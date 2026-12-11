@@ -1,0 +1,731 @@
+"""
+drone_web.py - full phone controller for the DW-M3 drone (v2).
+
+The laptop does the AI + flying; your phone's browser is the remote.
+
+Phone screen (turn the phone sideways, tap "Full screen"):
+  * live video with detection boxes - tap an object to lock on
+  * two virtual joysticks (left: up/down + turn, right: forward/back + sideways)
+  * Takeoff, Land, Hover, Give-to-remote, EMERGENCY STOP
+  * Follow on/off, follow speed, people-only, vertical follow
+  * Camera: lens switch, rotate 180
+  * Speed 30/60/100%, headless mode, gyro calibration
+  * Snapshot (download to phone), video recording (saved on the laptop)
+  * Arm gestures (More > Gestures): one arm up = pilot + follow, both up = hover,
+    arms stretched out sideways = land. Only the pilot is obeyed; no takeoff gesture.
+
+Setup each time
+  1. Drone on. Laptop on FLOW-UFO WiFi. KY UFO app closed.
+  2. Windows Mobile Hotspot ON, phone joined to it (phone mobile data OFF).
+  3. python drone_web.py          (or double-click drone_web.bat)
+  4. Phone browser: http://192.168.137.1:8000
+
+Safety
+  * The laptop only takes control at Takeoff / Calibrate / E-STOP. Before that,
+    and after "Remote", the physical remote flies the drone.
+  * Follow moves the drone only with a locked target; lost target / frozen video -> hover.
+  * Phone page silent for 2 s -> follow off + hover. Joystick packets stop -> sticks centre.
+  * Laptop keys in the video window: x = E-STOP, space = hover, q = land + quit.
+
+Detects ALL object types by default ("People only" toggle in the More panel).
+
+"""
+import json
+import os
+import socket
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import cv2
+import numpy as np
+from ultralytics import YOLO
+
+from drone_control import Drone
+from display_utils import BigWindow
+from gestures import GestureController
+
+URL = "rtsp://192.168.1.1:7070/webcam"
+PORT = 8000
+SHOW_WINDOW = "--no-window" not in sys.argv
+SAVE_DIR = os.path.join(os.path.expanduser("~"), "drone_media")
+
+CONF = 0.4
+DEADZONE = 0.12
+K_YAW, K_FWD, K_UP = 0.6, 3.0, 0.6
+BASE_MAX_YAW, BASE_MAX_FWD, BASE_MAX_UP = 0.35, 0.45, 0.35   # follow caps (full stick range)
+MIN_FWD = 0.18          # smallest forward/back push that gets past the drone's dead zone
+RELOCK_SEC = 3.0        # after losing the target, re-lock onto the same-looking object for this long
+FREEZE_SEC = 0.7
+PHONE_TIMEOUT = 2.0
+MANUAL_HOLD = 0.35        # joystick input overrides follow for this long after the last packet
+
+
+# ================================================================ shared state
+class State:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.jpeg = None
+        self.frame_size = (640, 352)
+        self.boxes = []
+        self.target_id = None
+        self.target_size = None
+        self.last_target = None         # (cx, cy, h_frac, name, time) of the locked object
+        self.lost_frames = 0
+        self.follow = False
+        self.follow_speed = 0.6         # 0.2 .. 1.0, scales the follow caps
+        self.people_only = "--person" in sys.argv
+        self.vertical = "--vertical" in sys.argv
+        self.rotate = False
+        self.recording = False
+        self.writer = None
+        self.last_snapshot = None
+        self.mode = "starting"
+        self.fps = 0.0
+        self.last_phone = 0.0
+        self.manual_t = 0.0
+        self.log = []
+
+    def note(self, msg):
+        print(msg)
+        with self.lock:
+            self.log = (self.log + [time.strftime("%H:%M:%S ") + msg])[-6:]
+
+
+S = State()
+drone = Drone(speed=1)
+G = GestureController()
+os.makedirs(SAVE_DIR, exist_ok=True)
+
+
+def lock_at(x, y):
+    with S.lock:
+        hits = [b for b in S.boxes if b["x1"] <= x <= b["x2"] and b["y1"] <= y <= b["y2"]]
+        if not hits:
+            return None
+        b = min(hits, key=lambda b: (b["x2"] - b["x1"]) * (b["y2"] - b["y1"]))
+        S.target_id, S.target_size = b["id"], b["h_frac"]
+    S.note(f"LOCKED #{b['id']} {b['name']}")
+    return b
+
+
+def command(name, value=None):
+    """All phone buttons and laptop keys end up here."""
+    if name == "takeoff":
+        drone.enable_control(); drone.takeoff(); S.note("takeoff (laptop has control)")
+    elif name == "land":
+        S.follow = False; drone.land(); S.note("land")
+    elif name == "hover":
+        S.follow = False; drone.hover(); S.note("hover")
+    elif name == "estop":
+        S.follow = False; drone.enable_control(); drone.emergency_stop(); S.note("EMERGENCY STOP")
+    elif name == "release":
+        S.follow = False; drone.disable_control(); S.note("control given back to the remote")
+    elif name == "calibrate":
+        if drone.flying:
+            S.note("calibrate only on the ground"); return True
+        drone.enable_control(); drone.calibrate(); S.note("gyro calibration - keep drone flat")
+    elif name == "follow":
+        S.follow = not S.follow; S.note("follow " + ("ON" if S.follow else "OFF"))
+    elif name == "unlock":
+        S.target_id = None; G.release(); S.note("unlocked (gesture pilot released)")
+    elif name == "gestures":
+        try:
+            G.set_enabled(not G.enabled)
+            S.note("gestures " + ("ON - raise one arm for 2 s to become pilot" if G.enabled else "OFF"))
+        except Exception as e:
+            G.enabled = False
+            S.note(f"gestures unavailable: {e} (run Drone AI once with internet to download the pose model)")
+    elif name == "speed":
+        drone.set_speed(int(value)); S.note(f"speed {[30, 60, 100][int(value) - 1]}%")
+    elif name == "headless":
+        S.note("headless " + ("ON" if drone.toggle_headless() else "OFF"))
+    elif name == "lens":
+        drone.switch_lens(); S.note("lens switched - video reconnecting...")
+        if STREAM is not None:
+            STREAM.request_reconnect(1.5)
+    elif name == "rotate":
+        S.rotate = not S.rotate; S.note("rotate 180 " + ("ON" if S.rotate else "OFF"))
+    elif name == "followspeed":
+        S.follow_speed = max(0.2, min(1.0, float(value)))
+    elif name == "people":
+        S.people_only = not S.people_only; S.target_id = None
+        S.note("detect " + ("people only" if S.people_only else "all objects"))
+    elif name == "vertical":
+        S.vertical = not S.vertical; S.note("vertical follow " + ("ON" if S.vertical else "OFF"))
+    elif name == "snapshot":
+        if S.jpeg:
+            fn = os.path.join(SAVE_DIR, f"snap_{time.strftime('%Y%m%d_%H%M%S')}.jpg")
+            open(fn, "wb").write(S.jpeg)
+            S.last_snapshot = S.jpeg
+            S.note("snapshot saved: " + os.path.basename(fn))
+    elif name == "record":
+        S.recording = not S.recording
+        if not S.recording and S.writer is not None:
+            S.writer.release(); S.writer = None
+        S.note("recording " + ("STARTED" if S.recording else f"saved in {SAVE_DIR}"))
+    else:
+        return False
+    return True
+
+
+def manual_sticks(lx, ly, rx, ry):
+    """Phone joysticks: left x = turn, left y = up/down, right x = sideways, right y = fwd/back."""
+    if not drone.control_on:
+        return False
+    vals = [max(-1.0, min(1.0, float(v))) for v in (lx, ly, rx, ry)]
+    if any(abs(v) > 0.05 for v in vals):
+        S.manual_t = time.time()
+        if S.follow:                      # touching a joystick cancels follow
+            S.follow = False
+            S.note("joystick used - follow OFF")
+    drone.set_sticks(roll=vals[2], pitch=vals[3], throttle=vals[1], yaw=vals[0])
+    return True
+
+
+# ================================================================ phone page
+PAGE = r"""<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Drone</title><style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none}
+html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,sans-serif;overflow:hidden;touch-action:none}
+#v{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+.bar{position:absolute;left:0;right:0;display:flex;gap:6px;padding:6px;align-items:center;flex-wrap:wrap;pointer-events:none}
+.bar>*{pointer-events:auto}
+#top{top:0;background:linear-gradient(#000c,#0000)}
+#bottom{bottom:0;justify-content:center;background:linear-gradient(#0000,#000c)}
+button{border:0;border-radius:10px;padding:9px 11px;font-size:14px;background:#ffffff26;color:#fff;backdrop-filter:blur(6px)}
+button:active{transform:scale(.95);opacity:.7}
+button.on{background:#1e88e5}
+button.warn{background:#ef6c00}
+#estop{background:#d50000;font-weight:800;padding:12px 18px;font-size:16px}
+#follow.on{background:#c62828}
+#st{flex:1;min-width:150px;font-size:13px;text-shadow:0 1px 2px #000}
+#rec.on{background:#d50000}
+.stick{position:absolute;bottom:58px;width:150px;height:150px;border-radius:50%;background:#ffffff1a;border:2px solid #ffffff40;touch-action:none}
+.stick .knob{position:absolute;left:50%;top:50%;width:60px;height:60px;margin:-30px 0 0 -30px;border-radius:50%;background:#ffffff80}
+.stick .lbl{position:absolute;width:100%;top:-18px;text-align:center;font-size:11px;color:#ccc}
+#sl{left:16px}#sr{right:16px}
+#panel{position:absolute;top:52px;right:8px;width:260px;max-height:calc(100% - 120px);overflow:auto;background:#111e;border-radius:12px;padding:10px;display:none;font-size:13px}
+#panel h4{margin:8px 0 4px;color:#90caf9;font-size:12px;text-transform:uppercase}
+#panel .row{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;align-items:center}
+#panel input[type=range]{width:100%}
+#log{position:absolute;left:180px;right:180px;bottom:60px;font-size:11px;color:#ddd;text-align:center;white-space:pre-line;text-shadow:0 1px 2px #000;pointer-events:none}
+#warn{position:absolute;inset:0;display:none;align-items:center;justify-content:center;background:#000a;font-size:18px;pointer-events:none}
+@media (orientation:portrait){#rot{display:flex!important}}
+#rot{position:absolute;inset:0;display:none;align-items:center;justify-content:center;background:#000e;font-size:18px;text-align:center;padding:30px;z-index:9}
+</style></head><body>
+<img id="v" alt="">
+<div id="top" class="bar">
+  <span id="st">connecting...</span>
+  <button onclick="c('takeoff',null,'Take off now? Area clear?')">Takeoff</button>
+  <button onclick="c('land')">Land</button>
+  <button onclick="c('hover')">Hover</button>
+  <button id="follow" onclick="c('follow')">Follow</button>
+  <button onclick="c('unlock')">Unlock</button>
+  <button onclick="togglePanel()">&#9881; More</button>
+  <button onclick="fs()">Full screen</button>
+</div>
+<div id="sl" class="stick"><div class="lbl">UP/DOWN + TURN</div><div class="knob"></div></div>
+<div id="sr" class="stick"><div class="lbl">FWD/BACK + SIDE</div><div class="knob"></div></div>
+<div id="log"></div>
+<div id="bottom" class="bar">
+  <button onclick="c('lens')">&#128247; Lens</button>
+  <button onclick="c('snapshot');setTimeout(()=>window.open('/last.jpg'),400)">Snapshot</button>
+  <button id="rec" onclick="c('record')">&#9679; Rec</button>
+  <button id="gest2" onclick="c('gestures')">&#9995; Gestures</button>
+  <button onclick="c('release',null,'Give control back to the physical remote?')">Remote</button>
+  <button id="estop" onclick="c('estop')">EMERGENCY STOP</button>
+</div>
+<div id="panel">
+  <h4>Camera</h4>
+  <div class="row"><button id="rotate" onclick="c('rotate')">Rotate 180&deg;</button></div>
+  <h4>Flight</h4>
+  <div class="row">Speed
+    <button id="sp1" onclick="c('speed',1)">30%</button>
+    <button id="sp2" onclick="c('speed',2)">60%</button>
+    <button id="sp3" onclick="c('speed',3)">100%</button></div>
+  <div class="row"><button id="headless" onclick="c('headless')">Headless</button>
+    <button class="warn" onclick="c('calibrate',null,'Drone flat and still on the ground?')">Calibrate gyro</button></div>
+  <h4>Follow</h4>
+  <div class="row">Follow speed <b id="fv">60%</b></div>
+  <input type="range" min="0.2" max="1" step="0.05" value="0.6" id="fsp" oninput="fv.textContent=Math.round(this.value*100)+'%';c('followspeed',this.value)">
+  <div class="row"><button id="people" onclick="c('people')">People only</button>
+    <button id="vertical" onclick="c('vertical')">Vertical follow</button></div>
+  <h4>Gestures</h4>
+  <div class="row"><button id="gest" onclick="c('gestures')">Gestures OFF</button></div>
+  <div class="row" style="color:#aaa;line-height:1.5">
+    &#9757; One arm up 2 s: become pilot + follow<br>
+    &#9757; One arm up 1.5 s (pilot): follow again<br>
+    &#128080; Both arms up 1.5 s: hover<br>
+    &#8596; Both arms out sideways (T) 2 s: land<br>
+    Only the pilot is obeyed. No takeoff gesture. Unlock releases the pilot.</div>
+</div>
+<div id="rot">Turn your phone sideways<br>for the controller</div>
+<div id="warn">Lost connection to laptop</div>
+<script>
+const $=id=>document.getElementById(id);
+let fw=640,fh=352,control=false;
+function c(n,v,ask){ if(ask&&!confirm(ask))return;
+  fetch('/cmd/'+n+(v!==null&&v!==undefined?'?v='+v:''),{method:'POST'}).catch(()=>{}); }
+function togglePanel(){const p=$('panel');p.style.display=p.style.display=='block'?'none':'block';}
+function fs(){const d=document.documentElement;(d.requestFullscreen||d.webkitRequestFullscreen).call(d)
+  .then(()=>screen.orientation&&screen.orientation.lock&&screen.orientation.lock('landscape').catch(()=>{})).catch(()=>{});}
+// video: fetch one JPEG after another (works on every phone browser)
+(function videoLoop(){
+  const img=$('v');let busy=false,lastUrl=null;
+  async function next(){
+    if(busy)return;busy=true;
+    try{const r=await fetch('/frame.jpg?t='+Date.now(),{cache:'no-store'});
+      if(r.ok){const b=await r.blob(),u=URL.createObjectURL(b);
+        img.onload=()=>{if(lastUrl)URL.revokeObjectURL(lastUrl);lastUrl=u;};img.src=u;}
+    }catch(e){}
+    busy=false;
+  }
+  setInterval(next,70);
+})();
+// tap on video = lock target
+$('v').addEventListener('click',e=>{
+  const img=$('v'),r=img.getBoundingClientRect(),s=Math.min(r.width/fw,r.height/fh);
+  const ox=(r.width-fw*s)/2,oy=(r.height-fh*s)/2;
+  const x=(e.clientX-r.left-ox)/s,y=(e.clientY-r.top-oy)/s;
+  if(x<0||y<0||x>fw||y>fh)return;
+  fetch('/click',{method:'POST',body:JSON.stringify({x:Math.round(x),y:Math.round(y)})});
+});
+// joysticks
+const sticks={sl:[0,0],sr:[0,0]};
+function setupStick(id){
+  const el=$(id),knob=el.querySelector('.knob');let pid=null;
+  function move(e){const r=el.getBoundingClientRect(),R=r.width/2;
+    let dx=e.clientX-r.left-R,dy=e.clientY-r.top-R;const d=Math.hypot(dx,dy);
+    if(d>R){dx*=R/d;dy*=R/d;}
+    knob.style.transform=`translate(${dx}px,${dy}px)`;sticks[id]=[dx/R,-dy/R];}
+  el.addEventListener('pointerdown',e=>{pid=e.pointerId;el.setPointerCapture(pid);move(e);e.preventDefault();});
+  el.addEventListener('pointermove',e=>{if(e.pointerId===pid)move(e);});
+  const end=e=>{if(e.pointerId!==pid)return;pid=null;knob.style.transform='';sticks[id]=[0,0];send(true);};
+  el.addEventListener('pointerup',end);el.addEventListener('pointercancel',end);
+}
+setupStick('sl');setupStick('sr');
+let lastActive=false;
+function send(force){
+  const a=sticks.sl,b=sticks.sr,active=[...a,...b].some(v=>Math.abs(v)>0.05);
+  if(active||force||lastActive){
+    fetch('/sticks',{method:'POST',body:JSON.stringify({lx:a[0],ly:a[1],rx:b[0],ry:b[1]})}).catch(()=>{});}
+  lastActive=active;
+}
+setInterval(send,80);
+// status
+async function poll(){
+  try{const s=await (await fetch('/status')).json();
+    fw=s.w;fh=s.h;control=s.control;
+    $('st').textContent=(s.control?'LAPTOP CONTROL':'REMOTE CONTROL')+' | '+s.mode+' | '+s.fps.toFixed(0)+' FPS';
+    $('follow').className=s.follow?'on':'';$('follow').textContent=s.follow?'Follow ON':'Follow';
+    $('rec').className=s.recording?'on':'';$('rec').innerHTML=s.recording?'&#9632; Stop rec':'&#9679; Rec';
+    ['sp1','sp2','sp3'].forEach((id,i)=>$(id).className=s.speed==i+1?'on':'');
+    $('headless').className=s.headless?'on':'';$('people').className=s.people?'on':'';
+    $('vertical').className=s.vertical?'on':'';
+    $('gest').className=s.gestures?'on':'';$('gest').textContent=s.gestures?'Gestures ON':'Gestures OFF';
+    $('gest2').className=s.gestures?'on':'';$('gest2').innerHTML=s.gestures?'&#9995; Gestures ON':'&#9995; Gestures';
+    if(s.gestures)$('st').textContent+=' | '+s.gstatus;$('rotate').className=s.rotate?'on':'';
+    document.querySelectorAll('.stick').forEach(el=>el.style.opacity=s.control?1:.35);
+    if(s.video_age>2)$('st').textContent+=' | NO VIDEO '+s.video_age+'s';
+    $('log').textContent=s.log.slice(-3).join('\n');$('warn').style.display='none';
+  }catch(e){$('warn').style.display='flex';}
+  setTimeout(poll,400);
+}
+poll();
+</script></body></html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body, ctype="application/json"):
+        data = body if isinstance(body, bytes) else body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length", 0) or 0)
+        try:
+            return json.loads(self.rfile.read(n) or b"{}")
+        except Exception:
+            return {}
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/test":
+            # quick check page: if this shows the video, the stream works on the phone
+            self._send(200, '<html><body style="margin:0;background:#000"><img src="/video" style="width:100%"></body></html>',
+                       "text/html")
+            return
+        if path == "/":
+            self._send(200, PAGE, "text/html; charset=utf-8")
+        elif path == "/status":
+            S.last_phone = time.time()
+            with S.lock:
+                body = json.dumps(dict(
+                    mode=S.mode, follow=S.follow, fps=S.fps, w=S.frame_size[0], h=S.frame_size[1],
+                    log=S.log, control=drone.control_on, flying=drone.flying, speed=drone.speed,
+                    headless=drone.headless, people=S.people_only, vertical=S.vertical,
+                    gestures=G.enabled, gstatus=G.status(),
+                    rotate=S.rotate, recording=S.recording,
+                    video_age=round(time.time() - STREAM.t, 1) if STREAM and STREAM.t else -1))
+            self._send(200, body)
+        elif path == "/frame.jpg":
+            S.last_phone = time.time()
+            if S.jpeg:
+                self._send(200, S.jpeg, "image/jpeg")
+            else:
+                self._send(503, "no frame", "text/plain")
+        elif path == "/last.jpg":
+            if S.last_snapshot:
+                self._send(200, S.last_snapshot, "image/jpeg")
+            else:
+                self._send(404, "no snapshot yet", "text/plain")
+        elif path == "/video":
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                while True:
+                    jpg = S.jpeg
+                    if jpg:
+                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                         + str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n")
+                    time.sleep(0.07)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+        else:
+            self._send(404, "{}")
+
+    def do_POST(self):
+        S.last_phone = time.time()
+        path, _, query = self.path.partition("?")
+        if path.startswith("/cmd/"):
+            value = query[2:] if query.startswith("v=") else None
+            try:
+                ok = command(path[5:], value)
+            except Exception as e:
+                S.note(f"command error: {e}"); ok = False
+            self._send(200 if ok else 400, json.dumps({"ok": ok}))
+        elif path == "/sticks":
+            p = self._body()
+            ok = manual_sticks(p.get("lx", 0), p.get("ly", 0), p.get("rx", 0), p.get("ry", 0))
+            self._send(200, json.dumps({"ok": ok}))
+        elif path == "/click":
+            p = self._body()
+            try:
+                b = lock_at(int(p["x"]), int(p["y"]))
+            except Exception:
+                b = None
+            self._send(200, json.dumps({"locked": b["id"] if b else None}))
+        else:
+            self._send(404, "{}")
+
+
+def laptop_ips():
+    ips = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ips.add(info[4][0])
+    except OSError:
+        pass
+    ips = [ip for ip in ips if not ip.startswith(("127.", "169.254.", "192.168.1."))]
+    return sorted(ips, key=lambda ip: (not ip.startswith("192.168.137."), ip))
+
+
+# ================================================================ video
+class LatestFrame:
+    """Newest frame from the drone. Uses read timeouts so a dead stream can never
+    hang it, and reconnects when the video stops (e.g. after a lens switch)."""
+
+    def __init__(self, url):
+        self.url, self.frame, self.t, self.running = url, None, 0.0, True
+        self.cap, self.opened_t, self.reconnect_at = None, 0.0, 0.0
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def request_reconnect(self, delay=1.5):
+        self.reconnect_at = time.time() + delay
+
+    def _open(self):
+        if self.cap is not None:
+            self.cap.release()
+        params = [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 4000]
+        if hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
+            params += [cv2.CAP_PROP_READ_TIMEOUT_MSEC, 2000]
+        self.cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG, params)
+        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        self.opened_t = time.time()
+
+    def _loop(self):
+        self._open()
+        while self.running:
+            if self.reconnect_at and time.time() >= self.reconnect_at:
+                self.reconnect_at = 0.0
+                print("video: reconnecting (lens switch)...")
+                self._open()
+            ok, f = self.cap.read() if self.cap.isOpened() else (False, None)
+            if ok:
+                self.frame, self.t = f, time.time()
+            else:
+                time.sleep(0.05)
+                if time.time() - max(self.t, self.opened_t) > 2.5:
+                    print("video: no frames - reconnecting...")
+                    self._open()
+
+    def stop(self):
+        self.running = False
+        if self.cap is not None:
+            self.cap.release()
+
+
+STREAM = None
+
+
+def view_transform(frame):
+    """Optional 180-degree rotation. Detection runs on what the phone sees."""
+    if S.rotate:
+        frame = cv2.rotate(frame, cv2.ROTATE_180)
+    return frame
+
+
+def relock(target, boxes, W, H):
+    """Keep following the same object when the tracker gives it a new ID
+    (after turning, a short occlusion or fast movement)."""
+    if S.target_id is None:
+        S.last_target, S.lost_frames = None, 0
+        return None
+    if target is not None:
+        cx, cy = (target["x1"] + target["x2"]) / 2, (target["y1"] + target["y2"]) / 2
+        S.last_target, S.lost_frames = (cx, cy, target["h_frac"], target["name"], time.time()), 0
+        return target
+    S.lost_frames += 1
+    lt = S.last_target
+    if lt is None or time.time() - lt[4] > RELOCK_SEC:
+        return None
+    best, best_d = None, 0.3 * W
+    for b in boxes:
+        if b["name"] != lt[3]:
+            continue
+        bx, by = (b["x1"] + b["x2"]) / 2, (b["y1"] + b["y2"]) / 2
+        d = ((bx - lt[0]) ** 2 + (by - lt[1]) ** 2) ** 0.5
+        if d < best_d and 0.55 < b["h_frac"] / max(lt[2], 1e-3) < 1.8:
+            best, best_d = b, d
+    if best is None:
+        return None
+    old = S.target_id
+    S.target_id = best["id"]
+    if G.pilot_id == old:
+        G.pilot_id = best["id"]          # gesture pilot follows the new ID too
+    S.note(f"re-locked #{old} -> #{best['id']}")
+    return best
+
+
+def handle_gesture(ev, boxes):
+    """Turn an accepted gesture into an action (only the pilot's gestures get here)."""
+    kind = ev[0]
+    if kind in ("claim", "follow"):
+        b = next((b for b in boxes if b["id"] == ev[1]), None)
+        if b:
+            with S.lock:
+                S.target_id, S.target_size = b["id"], b["h_frac"]
+        S.follow = True
+        S.note(f"gesture: {'pilot #' + str(ev[1]) + ' claimed, ' if kind == 'claim' else ''}FOLLOW")
+        if not drone.control_on:
+            S.note("(drone moves only after Takeoff from the phone)")
+    elif kind == "hover":
+        command("hover"); S.note("gesture: HOVER")
+    elif kind == "land":
+        if drone.flying:
+            command("land"); S.note("gesture: LAND")
+        else:
+            S.note("gesture: land ignored (not flying)")
+    elif kind == "pilot_lost":
+        S.follow = False
+        S.note("gesture pilot out of view 10 s - released, hovering")
+
+
+def clamp(v, m):
+    return max(-m, min(m, v))
+
+
+def dz(v):
+    return 0.0 if abs(v) < DEADZONE else v
+
+
+def on_mouse(event, x, y, flags, _):
+    if event == cv2.EVENT_LBUTTONDOWN:
+        lock_at(x, y)
+    elif event == cv2.EVENT_RBUTTONDOWN:
+        command("unlock")
+
+
+# ================================================================ main loop
+def main():
+    print("Loading YOLO model...")
+    model = YOLO("yolo11n.pt")
+
+    if not drone.start():
+        print("No reply from drone control port - check WiFi / close the phone app.")
+    print("Physical remote still in control. Laptop takes over at Takeoff / Calibrate / E-STOP.")
+
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    ips = laptop_ips()
+    print("\n" + "=" * 60)
+    if ips:
+        print("  On your phone open (type it exactly, no spaces):")
+        for ip in ips:
+            print(f"      http://{ip}:{PORT}")
+    else:
+        print("  No phone link found. Turn on Windows Mobile Hotspot, then restart this script.")
+    print(f"  Snapshots / recordings are saved in {SAVE_DIR}")
+    print("=" * 60 + "\n")
+
+    win = BigWindow("drone web", on_left_click=lambda x, y: lock_at(x, y),
+                    on_right_click=lambda x, y: command("unlock")) if SHOW_WINDOW else None
+    HELP = "t takeoff  l land  f follow  space hover  g gestures  c lens  s snap  r remote  v full  x E-STOP  q quit"
+
+    global STREAM
+    stream = STREAM = LatestFrame(URL)
+    frames, t0 = 0, time.time()
+    try:
+        while True:
+            raw = stream.frame
+            if raw is None:
+                if time.time() - S.manual_t > MANUAL_HOLD:
+                    drone.hover()
+                S.mode = "laptop is not getting video from the drone"
+                blank = np.zeros((352, 640, 3), np.uint8)
+                cv2.putText(blank, "Laptop: waiting for drone video...", (20, 160),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+                cv2.putText(blank, "Check laptop is on FLOW-UFO WiFi, phone app closed", (20, 195),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 200, 255), 1)
+                S.jpeg = cv2.imencode(".jpg", blank)[1].tobytes()   # phone sees this instead of black
+                if win:
+                    if win.show(blank, "Waiting for drone video...", HELP) == ord("q"):
+                        break
+                    time.sleep(0.03)
+                else:
+                    time.sleep(0.03)
+                continue
+
+            frame = view_transform(raw.copy())
+            H, W = frame.shape[:2]
+            frozen = time.time() - stream.t > FREEZE_SEC
+            phone_ok = S.last_phone == 0 or time.time() - S.last_phone < PHONE_TIMEOUT
+            manual = time.time() - S.manual_t < MANUAL_HOLD
+
+            res = model.track(frame, persist=True, conf=CONF, verbose=False,
+                              tracker="bytetrack.yaml", classes=[0] if S.people_only else None)[0]
+            boxes = []
+            if res.boxes is not None and res.boxes.id is not None:
+                for xyxy, tid, cls in zip(res.boxes.xyxy.tolist(), res.boxes.id.int().tolist(),
+                                          res.boxes.cls.int().tolist()):
+                    x1, y1, x2, y2 = map(int, xyxy)
+                    boxes.append(dict(id=tid, name=model.names[cls], x1=x1, y1=y1, x2=x2, y2=y2,
+                                      h_frac=(y2 - y1) / H))
+            with S.lock:
+                S.boxes, S.frame_size = boxes, (W, H)
+            for ev in G.update(frame, boxes, H):
+                handle_gesture(ev, boxes)
+            target = next((b for b in boxes if b["id"] == S.target_id), None)
+            target = relock(target, boxes, W, H)
+
+            for b in boxes:
+                locked = target is not None and b["id"] == target["id"]
+                color = (0, 0, 255) if locked else (0, 200, 0)
+                cv2.rectangle(frame, (b["x1"], b["y1"]), (b["x2"], b["y2"]), color, 3 if locked else 1)
+                cv2.putText(frame, f"#{b['id']} {b['name']}", (b["x1"], max(15, b["y1"] - 5)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2 if locked else 1)
+            cv2.drawMarker(frame, (W // 2, H // 2), (255, 255, 255), cv2.MARKER_CROSS, 20, 1)
+            G.draw(frame, cv2)
+
+            k = S.follow_speed / 0.6
+            yaw = pitch = thr = 0.0
+            if target:
+                cx, cy = (target["x1"] + target["x2"]) / 2, (target["y1"] + target["y2"]) / 2
+                es = S.target_size - target["h_frac"]       # + = target got smaller = walked away
+                yaw = clamp(K_YAW * dz((cx - W / 2) / (W / 2)), BASE_MAX_YAW * k)
+                pitch = clamp(K_FWD * es, BASE_MAX_FWD * k) if abs(es) > 0.03 else 0.0
+                if pitch:
+                    pitch = (1 if pitch > 0 else -1) * max(MIN_FWD, abs(pitch))
+                thr = clamp(-K_UP * dz((cy - H / 2) / (H / 2)), BASE_MAX_UP * k) if S.vertical else 0.0
+                cv2.line(frame, (W // 2, H // 2), (int(cx), int(cy)), (0, 0, 255), 2)
+
+            if S.follow and not phone_ok:
+                S.follow = False
+                S.note("phone not responding - follow OFF, hovering")
+
+            if manual:
+                mode = "MANUAL (joysticks)"
+            elif S.follow and target and not frozen:
+                drone.set_sticks(pitch=pitch, throttle=thr, yaw=yaw, full_range=True)
+                mode = f"FOLLOWING #{target['id']}"
+            else:
+                drone.hover()
+                if frozen:
+                    mode = "VIDEO FROZEN - hovering"
+                elif S.follow and S.target_id is not None:
+                    mode = f"TARGET #{S.target_id} LOST - hovering"
+                elif S.follow:
+                    mode = "FOLLOW ON - tap a target"
+                elif target:
+                    mode = f"LOCKED #{target['id']} - press Follow"
+                else:
+                    mode = "tap an object to lock"
+            S.mode = mode
+
+            frames += 1
+            if time.time() - t0 >= 1:
+                S.fps, frames, t0 = frames / (time.time() - t0), 0, time.time()
+            if S.recording:
+                cv2.circle(frame, (W - 15, 15), 6, (0, 0, 255), -1)
+                if S.writer is None:
+                    fn = os.path.join(SAVE_DIR, f"rec_{time.strftime('%Y%m%d_%H%M%S')}.mp4")
+                    S.writer = cv2.VideoWriter(fn, cv2.VideoWriter_fourcc(*"mp4v"), max(5, S.fps or 10), (W, H))
+                S.writer.write(frame)
+
+            ok, jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
+            if ok:
+                S.jpeg = jpg.tobytes()
+
+            if win:
+                status = (("LAPTOP CONTROL" if drone.control_on else "REMOTE CONTROL")
+                          + f"  |  {mode}  |  {S.fps:.0f} FPS"
+                          + (f"  |  {G.status()}" if G.enabled else ""))
+                key = win.show(frame, status, HELP)
+                keymap = {ord("x"): "estop", ord(" "): "hover", ord("t"): "takeoff",
+                          ord("l"): "land", ord("f"): "follow", ord("r"): "release",
+                          ord("c"): "lens", ord("s"): "snapshot", ord("g"): "gestures"}
+                if key == ord("q"):
+                    break
+                if key in keymap:
+                    command(keymap[key])
+    except KeyboardInterrupt:
+        print("\nCtrl+C")
+    finally:
+        print("Shutting down...")
+        S.follow = False
+        if drone.control_on and drone.flying:
+            drone.land()
+            time.sleep(1.5)
+        if S.writer is not None:
+            S.writer.release()
+        drone.stop()
+        stream.stop()
+        server.shutdown()
+        cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()

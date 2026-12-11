@@ -1,0 +1,12 @@
+# AI models are downloaded automatically on first run
+*.pt
+*.onnx
+# recordings, snapshots, local config
+drone_media/
+*.mp4
+*.jpg
+probe_log.txt
+tilt_config.json
+__pycache__/
+*.pyc
+.venv/
