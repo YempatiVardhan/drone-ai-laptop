@@ -49,6 +49,8 @@ class Drone:
         self.verbose = verbose
         self.sock = None
         self.board_id = None          # filled from the drone's reply
+        self.last_reply = 0.0         # time of the drone's last answer
+        self.pairing = False          # True while pair() runs
         self.running = False
         self.control_on = False
         self.lock = threading.Lock()
@@ -75,12 +77,12 @@ class Drone:
         t0 = time.time()
         while self.board_id is None and time.time() - t0 < wait_reply:
             time.sleep(0.05)
-        if self.board_id is None:
+        if not self.connected:
             self._log("WARNING: no reply from drone on UDP 7099 (is the laptop on the drone WiFi?)")
         else:
             self._log(f"Drone replied, board id {self.board_id} -> "
                       f"{'8-byte' if self.short_packets else '20-byte'} control packets")
-        return self.board_id is not None
+        return self.connected
 
     @property
     def short_packets(self):
@@ -126,19 +128,67 @@ class Drone:
     # NOTE: on GL boards takeoff and land are the SAME bit (a one-key toggle),
     # exactly like the app's single takeoff/land button. We track the state so
     # "land" can never be sent while on the ground (which would take off).
+    @property
+    def connected(self):
+        """The drone answered in the last 3 s (commands are reaching it)."""
+        return time.time() - self.last_reply < 3.0
+
     def takeoff(self):
+        """Takes control if needed and sends the one-key takeoff. Returns True if sent."""
         if self._busy("fast_fly") or self._busy("fast_drop"):
-            return
+            return False
+        if not self.connected:
+            self._log("no drone connection - takeoff not sent (laptop on FLOW-UFO?)"); return False
         if self.flying:
-            self._log("already flying - takeoff ignored"); return
+            self._log("already flying according to the app - use 'fix status' if it is on the ground")
+            return False
+        self.enable_control()
         self.hover(); self._pulse("fast_fly", 1.0); self.flying = True; self._log("TAKEOFF")
+        return True
 
     def land(self):
         if self._busy("fast_fly") or self._busy("fast_drop"):
             return
+        if not self.connected:
+            self._log("no drone connection - land not sent"); return False
         if not self.flying:
-            self._log("not flying - land ignored"); return
+            self._log("not flying according to the app - land ignored ('fix status' if it is flying)")
+            return False
         self.hover(); self._pulse("fast_drop", 1.0); self.flying = False; self._log("LAND")
+        return True
+
+    def reset_flying(self, now_flying):
+        """Correct the app's flying/landed state when it is wrong."""
+        self.flying = now_flying
+        self._log("marked as " + ("flying" if now_flying else "on the ground"))
+
+    def pair(self):
+        """Pair the drone with the laptop like the physical remote does (throttle full up, then
+        full down). Use when the drone's lights keep blinking. Ground only - motors stay off."""
+        if self.flying:
+            self._log("pair only on the ground"); return False
+        if not self.connected:
+            self._log("no drone connection - laptop on FLOW-UFO?"); return False
+        if self.pairing:
+            return False
+        self.pairing = True
+        self.enable_control()
+
+        def run():
+            try:
+                self._log("pairing... watch the drone's lights")
+                time.sleep(self.LEAD_IN + 0.1)
+                for thr in (1.0, -1.0):          # full up, then full down, 1.2 s each
+                    end = time.time() + 1.2
+                    while time.time() < end:
+                        self.set_sticks(throttle=thr)
+                        time.sleep(0.04)
+                self.hover()
+                self._log("pairing sent - the lights should now be steady")
+            finally:
+                self.pairing = False
+        threading.Thread(target=run, daemon=True).start()
+        return True
 
     def emergency_stop(self):
         """Cuts the motors - the drone will DROP. Only for real emergencies."""
@@ -220,8 +270,10 @@ class Drone:
                 data, _ = self.sock.recvfrom(1024)
             except (socket.timeout, OSError):
                 continue
-            if data and self.board_id is None:
-                self.board_id = data[0]
+            if data:
+                self.last_reply = time.time()
+                if self.board_id is None and data[0] != 0x66:
+                    self.board_id = data[0]
 
     def _send(self, data):
         try:

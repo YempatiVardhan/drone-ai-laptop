@@ -23,7 +23,7 @@ Safety built in:
     * the drone only moves when FOLLOW is on AND a target is locked
     * target lost / video frozen  -> sticks centred (drone hovers in place)
     * if this script stops sending, the drone centres its sticks within 0.6 s
-    * speeds are capped by MAX_YAW / MAX_FWD / MAX_UP below
+    * smooth, delay-tolerant steering from follow_ctrl.py (FOLLOW_SPEED below; --reverse flips turning)
 """
 import sys
 import threading
@@ -34,10 +34,14 @@ import numpy as np
 from ultralytics import YOLO
 
 from drone_control import Drone
+from follow_ctrl import FollowMotion
 
 URL = "rtsp://192.168.1.1:7070/webcam"
 ONLY_PEOPLE = "--person" in sys.argv
 VERTICAL = "--vertical" in sys.argv     # also move up/down to keep target centred
+FOLLOW_SPEED = 0.5                      # 0.3 .. 1.0
+FM = FollowMotion()
+FM.reverse_yaw = "--reverse" in sys.argv  # if the drone turns away from the target
 for a in sys.argv[1:]:
     if a.startswith("rtsp://") or a.startswith("http"):
         URL = a
@@ -45,8 +49,6 @@ for a in sys.argv[1:]:
 CONF = 0.4
 LOST_AFTER = 15
 DEADZONE = 0.12
-K_YAW, K_FWD, K_UP = 0.8, 2.5, 0.6
-MAX_YAW, MAX_FWD, MAX_UP = 0.5, 0.5, 0.35   # caps in stick units (-1..1). Start low!
 FREEZE_SEC = 0.7                            # no new video for this long -> hover
 
 
@@ -156,16 +158,19 @@ def main():
             yaw = pitch = thr = 0.0
             if target:
                 cx, cy = (target["x1"] + target["x2"]) / 2, (target["y1"] + target["y2"]) / 2
-                ex = dz((cx - W / 2) / (W / 2))
-                ey = dz((cy - H / 2) / (H / 2))
-                es = state["target_size"] - target["h_frac"]
-                yaw = clamp(K_YAW * ex, MAX_YAW)
-                pitch = clamp(K_FWD * es, MAX_FWD) if abs(es) > 0.04 else 0.0
-                thr = clamp(-K_UP * ey, MAX_UP) if VERTICAL else 0.0
                 cv2.line(frame, (W // 2, H // 2), (int(cx), int(cy)), (0, 0, 255), 2)
+            if follow and target and not frozen:
+                yaw, pitch, thr, runaway = FM.compute(
+                    (target["x1"], target["y1"], target["x2"], target["y2"]),
+                    state["target_size"], W, H, FOLLOW_SPEED, VERTICAL)
+                if runaway:
+                    follow = False
+                    print("target keeps escaping - follow stopped (try --reverse if it turns the wrong way)")
+            else:
+                FM.reset()
 
             if follow and target and not frozen:
-                drone.set_sticks(pitch=pitch, throttle=thr, yaw=yaw)
+                drone.set_sticks(pitch=pitch, throttle=thr, yaw=yaw, full_range=True)
                 mode = f"FOLLOWING #{target['id']}  yaw {yaw:+.2f} fwd {pitch:+.2f} up {thr:+.2f}"
                 mcolor = (0, 0, 255)
             else:

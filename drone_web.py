@@ -9,7 +9,8 @@ Phone screen (turn the phone sideways, tap "Full screen"):
   * Takeoff, Land, Hover, Give-to-remote, EMERGENCY STOP
   * Follow on/off, follow speed, people-only, vertical follow
   * Camera: lens switch, rotate 180
-  * Speed 30/60/100%, headless mode, gyro calibration
+  * Speed 30/60/100%, headless mode, gyro calibration, pair drone, fix flying status
+  * Smooth follow (follow_ctrl.py), reverse-turn option
   * Snapshot (download to phone), video recording (saved on the laptop)
   * Arm gestures (More > Gestures): one arm up = pilot + follow, both up = hover,
     arms stretched out sideways = land. Only the pilot is obeyed; no takeoff gesture.
@@ -45,6 +46,7 @@ from ultralytics import YOLO
 from drone_control import Drone
 from display_utils import BigWindow
 from gestures import GestureController
+from follow_ctrl import FollowMotion
 
 URL = "rtsp://192.168.1.1:7070/webcam"
 PORT = 8000
@@ -53,9 +55,7 @@ SAVE_DIR = os.path.join(os.path.expanduser("~"), "drone_media")
 
 CONF = 0.4
 DEADZONE = 0.12
-K_YAW, K_FWD, K_UP = 0.6, 3.0, 0.6
-BASE_MAX_YAW, BASE_MAX_FWD, BASE_MAX_UP = 0.35, 0.45, 0.35   # follow caps (full stick range)
-MIN_FWD = 0.18          # smallest forward/back push that gets past the drone's dead zone
+# follow steering lives in follow_ctrl.py (smooth, delay-tolerant; same as the Android app)
 RELOCK_SEC = 3.0        # after losing the target, re-lock onto the same-looking object for this long
 FREEZE_SEC = 0.7
 PHONE_TIMEOUT = 2.0
@@ -74,7 +74,7 @@ class State:
         self.last_target = None         # (cx, cy, h_frac, name, time) of the locked object
         self.lost_frames = 0
         self.follow = False
-        self.follow_speed = 0.6         # 0.2 .. 1.0, scales the follow caps
+        self.follow_speed = 0.5         # 0.3 .. 1.0, scales the follow turn/forward speed
         self.people_only = "--person" in sys.argv
         self.vertical = "--vertical" in sys.argv
         self.rotate = False
@@ -96,6 +96,7 @@ class State:
 S = State()
 drone = Drone(speed=1)
 G = GestureController()
+FM = FollowMotion()
 os.makedirs(SAVE_DIR, exist_ok=True)
 
 
@@ -113,7 +114,19 @@ def lock_at(x, y):
 def command(name, value=None):
     """All phone buttons and laptop keys end up here."""
     if name == "takeoff":
-        drone.enable_control(); drone.takeoff(); S.note("takeoff (laptop has control)")
+        if drone.takeoff():
+            S.note("takeoff sent (laptop has control) - motors should start within 1 s")
+        else:
+            S.note("takeoff NOT sent - see the message above (drone connected? lights steady?)")
+    elif name == "pair":
+        if drone.pair():
+            S.note("pairing: throttle up, then down - watch the drone's lights turn steady")
+    elif name == "fixstatus":
+        drone.reset_flying(not drone.flying)
+        S.note("status fixed: drone is " + ("FLYING" if drone.flying else "ON THE GROUND"))
+    elif name == "reverse":
+        FM.reverse_yaw = not FM.reverse_yaw
+        S.note("follow turn direction " + ("REVERSED" if FM.reverse_yaw else "normal"))
     elif name == "land":
         S.follow = False; drone.land(); S.note("land")
     elif name == "hover":
@@ -148,7 +161,7 @@ def command(name, value=None):
     elif name == "rotate":
         S.rotate = not S.rotate; S.note("rotate 180 " + ("ON" if S.rotate else "OFF"))
     elif name == "followspeed":
-        S.follow_speed = max(0.2, min(1.0, float(value)))
+        S.follow_speed = max(0.3, min(1.0, float(value)))
     elif name == "people":
         S.people_only = not S.people_only; S.target_id = None
         S.note("detect " + ("people only" if S.people_only else "all objects"))
@@ -220,7 +233,7 @@ button.warn{background:#ef6c00}
 <img id="v" alt="">
 <div id="top" class="bar">
   <span id="st">connecting...</span>
-  <button onclick="c('takeoff',null,'Take off now? Area clear?')">Takeoff</button>
+  <button onclick="c('takeoff',null,'Take off now? Area clear?\n\nThe drone lights must be STEADY. If they keep blinking, cancel and use More > Pair drone first.')">Takeoff</button>
   <button onclick="c('land')">Land</button>
   <button onclick="c('hover')">Hover</button>
   <button id="follow" onclick="c('follow')">Follow</button>
@@ -249,9 +262,12 @@ button.warn{background:#ef6c00}
     <button id="sp3" onclick="c('speed',3)">100%</button></div>
   <div class="row"><button id="headless" onclick="c('headless')">Headless</button>
     <button class="warn" onclick="c('calibrate',null,'Drone flat and still on the ground?')">Calibrate gyro</button></div>
+  <div class="row"><button class="warn" onclick="c('pair',null,'Pair the drone? Drone on the ground, physical remote OFF. Throttle goes full up then full down (motors stay off). Watch the lights turn steady.')">Pair drone (lights blinking?)</button></div>
+  <div class="row"><button onclick="c('fixstatus',null,'Correct the flying / on-the-ground status?')">Fix flying status</button>
+    <button id="reverse" onclick="c('reverse')">Reverse turn</button></div>
   <h4>Follow</h4>
-  <div class="row">Follow speed <b id="fv">60%</b></div>
-  <input type="range" min="0.2" max="1" step="0.05" value="0.6" id="fsp" oninput="fv.textContent=Math.round(this.value*100)+'%';c('followspeed',this.value)">
+  <div class="row">Follow speed <b id="fv">50%</b></div>
+  <input type="range" min="0.3" max="1" step="0.05" value="0.5" id="fsp" oninput="fv.textContent=Math.round(this.value*100)+'%';c('followspeed',this.value)">
   <div class="row"><button id="people" onclick="c('people')">People only</button>
     <button id="vertical" onclick="c('vertical')">Vertical follow</button></div>
   <h4>Gestures</h4>
@@ -326,6 +342,9 @@ async function poll(){
     ['sp1','sp2','sp3'].forEach((id,i)=>$(id).className=s.speed==i+1?'on':'');
     $('headless').className=s.headless?'on':'';$('people').className=s.people?'on':'';
     $('vertical').className=s.vertical?'on':'';
+    $('reverse').className=s.reverse?'on':'';
+    if(s.pairing)$('st').textContent+=' | PAIRING';
+    if(!s.linked)$('st').textContent+=' | NO DRONE LINK';
     $('gest').className=s.gestures?'on':'';$('gest').textContent=s.gestures?'Gestures ON':'Gestures OFF';
     $('gest2').className=s.gestures?'on':'';$('gest2').innerHTML=s.gestures?'&#9995; Gestures ON':'&#9995; Gestures';
     if(s.gestures)$('st').textContent+=' | '+s.gstatus;$('rotate').className=s.rotate?'on':'';
@@ -376,6 +395,7 @@ class Handler(BaseHTTPRequestHandler):
                     log=S.log, control=drone.control_on, flying=drone.flying, speed=drone.speed,
                     headless=drone.headless, people=S.people_only, vertical=S.vertical,
                     gestures=G.enabled, gstatus=G.status(),
+                    reverse=FM.reverse_yaw, pairing=drone.pairing, linked=drone.connected,
                     rotate=S.rotate, recording=S.recording,
                     video_age=round(time.time() - STREAM.t, 1) if STREAM and STREAM.t else -1))
             self._send(200, body)
@@ -593,7 +613,7 @@ def main():
 
     win = BigWindow("drone web", on_left_click=lambda x, y: lock_at(x, y),
                     on_right_click=lambda x, y: command("unlock")) if SHOW_WINDOW else None
-    HELP = "t takeoff  l land  f follow  space hover  g gestures  c lens  s snap  r remote  v full  x E-STOP  q quit"
+    HELP = "t takeoff  l land  f follow  space hover  g gestures  p pair  c lens  s snap  r remote  v full  x E-STOP  q quit"
 
     global STREAM
     stream = STREAM = LatestFrame(URL)
@@ -602,7 +622,7 @@ def main():
         while True:
             raw = stream.frame
             if raw is None:
-                if time.time() - S.manual_t > MANUAL_HOLD:
+                if time.time() - S.manual_t > MANUAL_HOLD and not drone.pairing:
                     drone.hover()
                 S.mode = "laptop is not getting video from the drone"
                 blank = np.zeros((352, 640, 3), np.uint8)
@@ -650,17 +670,19 @@ def main():
             cv2.drawMarker(frame, (W // 2, H // 2), (255, 255, 255), cv2.MARKER_CROSS, 20, 1)
             G.draw(frame, cv2)
 
-            k = S.follow_speed / 0.6
             yaw = pitch = thr = 0.0
             if target:
                 cx, cy = (target["x1"] + target["x2"]) / 2, (target["y1"] + target["y2"]) / 2
-                es = S.target_size - target["h_frac"]       # + = target got smaller = walked away
-                yaw = clamp(K_YAW * dz((cx - W / 2) / (W / 2)), BASE_MAX_YAW * k)
-                pitch = clamp(K_FWD * es, BASE_MAX_FWD * k) if abs(es) > 0.03 else 0.0
-                if pitch:
-                    pitch = (1 if pitch > 0 else -1) * max(MIN_FWD, abs(pitch))
-                thr = clamp(-K_UP * dz((cy - H / 2) / (H / 2)), BASE_MAX_UP * k) if S.vertical else 0.0
                 cv2.line(frame, (W // 2, H // 2), (int(cx), int(cy)), (0, 0, 255), 2)
+            if S.follow and target and not frozen and not manual:
+                yaw, pitch, thr, runaway = FM.compute(
+                    (target["x1"], target["y1"], target["x2"], target["y2"]),
+                    S.target_size, W, H, S.follow_speed, S.vertical)
+                if runaway:
+                    S.follow = False
+                    S.note("target keeps escaping - follow stopped (wrong way? More > Reverse turn)")
+            else:
+                FM.reset()
 
             if S.follow and not phone_ok:
                 S.follow = False
@@ -672,7 +694,8 @@ def main():
                 drone.set_sticks(pitch=pitch, throttle=thr, yaw=yaw, full_range=True)
                 mode = f"FOLLOWING #{target['id']}"
             else:
-                drone.hover()
+                if not drone.pairing:
+                    drone.hover()
                 if frozen:
                     mode = "VIDEO FROZEN - hovering"
                 elif S.follow and S.target_id is not None:
@@ -700,13 +723,16 @@ def main():
                 S.jpeg = jpg.tobytes()
 
             if win:
-                status = (("LAPTOP CONTROL" if drone.control_on else "REMOTE CONTROL")
+                status = (("" if drone.connected else "NO DRONE LINK  |  ")
+                          + ("LAPTOP CONTROL" if drone.control_on else "REMOTE CONTROL")
+                          + ("  |  PAIRING" if drone.pairing else "")
                           + f"  |  {mode}  |  {S.fps:.0f} FPS"
                           + (f"  |  {G.status()}" if G.enabled else ""))
                 key = win.show(frame, status, HELP)
                 keymap = {ord("x"): "estop", ord(" "): "hover", ord("t"): "takeoff",
                           ord("l"): "land", ord("f"): "follow", ord("r"): "release",
-                          ord("c"): "lens", ord("s"): "snapshot", ord("g"): "gestures"}
+                          ord("c"): "lens", ord("s"): "snapshot", ord("g"): "gestures",
+                          ord("p"): "pair"}
                 if key == ord("q"):
                     break
                 if key in keymap:

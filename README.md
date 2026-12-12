@@ -35,7 +35,9 @@ Phone (browser) ──hotspot :8000──▶ Laptop (YOLO11 + tracking + follow)
 
 3. The launcher joins FLOW-UFO WiFi, turns on Windows Mobile Hotspot and prints its name/password.
 4. Phone: mobile data **off**, join the laptop hotspot, open **`192.168.137.1:8000`**, hold sideways, Full screen.
-5. Take off from the phone's **Takeoff** button.
+5. The drone's lights must be **steady**. If they keep blinking it is not paired: phone **More → Pair drone**
+   (or key **p**), or pair the physical remote (throttle full up, then full down).
+6. Take off from the phone's **Takeoff** button (it is refused while there is no drone link).
 
 ## Laptop keys (video window)
 | Key | Action |
@@ -45,6 +47,7 @@ Phone (browser) ──hotspot :8000──▶ Laptop (YOLO11 + tracking + follow)
 | space | Hover, follow off |
 | f | Follow on/off |
 | g | Gestures on/off |
+| p | Pair drone (lights blinking) |
 | c | Switch camera lens |
 | s | Snapshot |
 | r | Give control back to the remote |
@@ -67,7 +70,8 @@ Off by default · one pilot only · claimer must fill ≥30 % of the picture · 
 | File | What it does |
 |---|---|
 | `drone_web.py` | Phone controller: detection, tracking, follow, gestures, recording (option 1) |
-| `drone_control.py` | Drone protocol: flight sticks, takeoff/land/stop, lens, calibration |
+| `drone_control.py` | Drone protocol: flight sticks, takeoff/land/stop, lens, calibration, pairing |
+| `follow_ctrl.py` | Smooth, delay-tolerant follow steering (same as the Android app) |
 | `gestures.py` | Arm-gesture recognition and pilot rules (YOLO11n-pose) |
 | `display_utils.py` | Full-screen laptop video window |
 | `drone_track.py` | Detection + lock-on without flight control (option 2) |
@@ -75,6 +79,13 @@ Off by default · one pilot only · claimer must fill ≥30 % of the picture · 
 | `drone_test.py` / `drone_hop.py` | Props-off motor test / first short flight |
 | `drone_detect.py` / `drone_probe.py` | Simplest detection viewer / find the video address |
 | `DroneAI.bat`, `install_DroneAI.bat`, `Drone AI (Desktop).bat`, `hotspot.ps1` | Launchers and hotspot |
+
+## Follow
+The video reaches the laptop ~0.3–0.7 s late, so follow uses a smooth controller (`follow_ctrl.py`):
+small centre zone, gentle turn that grows towards the edge, braking as the target comes back,
+smooth ramps, and a runaway guard that stops follow if the target keeps escaping.
+Phone **More**: Follow speed (30–100 %, default 50 %), Reverse turn (if it turns the wrong way),
+Fix flying status (if the app thinks it is flying while it is on the ground, or the opposite).
 
 ## Drone protocol (decoded from the KY UFO app)
 - Video: `rtsp://192.168.1.1:7070/webcam` over UDP, 640 × 352
