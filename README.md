@@ -15,7 +15,10 @@ The ready-to-run Windows app is **DroneAI-Windows.zip** on this repository's
 Unzip it and double-click `DroneAI.exe`. This repository holds the source the app is built from
 (`build_app.bat`, see below).
 
-## Licences of what is bundled
+## Licence
+This repository's code and the Drone AI app are licensed under the
+**GNU Affero General Public License v3.0** – see [LICENSE](LICENSE).
+
 The app and this code use [Ultralytics](https://github.com/ultralytics/ultralytics) (YOLO11 models
 and library), which is licensed under **AGPL-3.0**; the zip bundles it, and this repository is the
 matching source. Other bundled parts: PyTorch (BSD-3-Clause), OpenCV (Apache 2.0), lap (BSD-2-Clause),
