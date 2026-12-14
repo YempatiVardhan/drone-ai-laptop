@@ -11,12 +11,13 @@ echo.
 echo  Switch the drone ON and put it flat on the ground.
 echo  Close the KY UFO app on your phone.
 echo.
-echo   [1] Phone controller + object detection (all objects) + follow  (default)
-echo   [2] Object detection only  (fly with the physical remote)
-echo   [3] Gyro calibration
-echo   [4] Props-OFF motor test
+echo   [1] AI Ready School app (Drone tool in Chrome on this laptop)  (default)
+echo   [2] Phone controller + object detection (all objects) + follow
+echo   [3] Object detection only  (fly with the physical remote)
+echo   [4] Gyro calibration
+echo   [5] Props-OFF motor test
 echo.
-choice /c 1234 /t 10 /d 1 /n /m "Choose 1-4 (auto-starts 1 in 10 s): "
+choice /c 12345 /t 10 /d 1 /n /m "Choose 1-5 (auto-starts 1 in 10 s): "
 set MODE=%errorlevel%
 echo.
 
@@ -44,6 +45,11 @@ if not exist yolo11n.pt (
     python -c "from ultralytics import YOLO; YOLO('yolo11n.pt')"
     if not exist yolo11n.pt ( echo       Model download failed - connect to internet and retry. & pause & exit /b 1 )
 )
+if not exist face_recognition_sface_2021dec.onnx (
+    echo       Downloading the face models ^(needs internet^)...
+    python faces.py --download >nul 2>&1
+    if not exist face_recognition_sface_2021dec.onnx echo       Face models not downloaded - known people will be unavailable until you run this with internet.
+)
 echo       OK
 
 rem ---------------------------------------------------------------- 2. drone WiFi
@@ -54,7 +60,11 @@ if defined PROF set "PROF=%PROF:~1%"
 netsh wlan show interfaces | findstr /i "FLOW-UFO" >nul
 if not errorlevel 1 goto wifiok
 if not defined PROF goto noprofile
-netsh wlan connect name="%PROF%" >nul
+rem Laptop with two WiFi adapters (built-in on the drone, USB one on the internet):
+rem name the adapter that should join FLOW-UFO once with   setx DRONE_WIFI "Wi-Fi"
+set "IFARG="
+if defined DRONE_WIFI set IFARG=interface="%DRONE_WIFI%"
+netsh wlan connect name="%PROF%" %IFARG% >nul
 set /a TRIES=0
 :waitwifi
 timeout /t 1 /nobreak >nul
@@ -74,9 +84,10 @@ exit /b 1
 echo       Connected to the drone
 timeout /t 2 /nobreak >nul
 
-if "%MODE%"=="3" goto calibrate
-if "%MODE%"=="4" goto motortest
-if "%MODE%"=="2" goto detectonly
+if "%MODE%"=="4" goto calibrate
+if "%MODE%"=="5" goto motortest
+if "%MODE%"=="3" goto detectonly
+if "%MODE%"=="1" goto appmode
 
 rem ---------------------------------------------------------------- 3. hotspot for the phone
 echo [3/5] Starting the hotspot for your phone...
@@ -99,6 +110,22 @@ echo.
 echo   ************************************************************
 echo     On your phone open:   192.168.137.1:8000
 echo     Hold the phone sideways, tap "Full screen".
+echo     Laptop window keys:  x = EMERGENCY STOP   q = quit
+echo   ************************************************************
+echo.
+set OPENCV_FFMPEG_CAPTURE_OPTIONS=rtsp_transport;udp
+python drone_web.py
+goto end
+
+:appmode
+rem The page runs in Chrome on this laptop, so no hotspot or firewall rule is needed.
+rem The laptop also needs internet (USB WiFi adapter, cable or phone USB tethering)
+rem to open the AI Ready School site while the built-in WiFi is on FLOW-UFO.
+echo [3/3] Starting the drone helper for AI Ready School...
+echo.
+echo   ************************************************************
+echo     In Chrome on THIS laptop open AI Ready School ^> Tools ^> Drone.
+echo     If Chrome asks to allow access to local network devices, click Allow.
 echo     Laptop window keys:  x = EMERGENCY STOP   q = quit
 echo   ************************************************************
 echo.

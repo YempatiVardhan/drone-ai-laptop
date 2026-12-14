@@ -14,12 +14,16 @@ Phone screen (turn the phone sideways, tap "Full screen"):
   * Snapshot (download to phone), video recording (saved on the laptop)
   * Arm gestures (More > Gestures): one arm up = pilot + follow, both up = hover,
     arms stretched out sideways = land. Only the pilot is obeyed; no takeoff gesture.
+  * Known people (faces.py): photos in ~/drone_faces/<name>/ -> their name on the video,
+    and Find locks onto that person whenever their face is seen (--no-faces turns it off).
 
 Setup each time
   1. Drone on. Laptop on FLOW-UFO WiFi. KY UFO app closed.
   2. Windows Mobile Hotspot ON, phone joined to it (phone mobile data OFF).
   3. python drone_web.py          (or double-click drone_web.bat)
   4. Phone browser: http://192.168.137.1:8000
+     or the AI Ready School "Drone" tool in Chrome on this laptop
+     (it talks to http://127.0.0.1:8000; other websites are refused, see web_access.py)
 
 Safety
   * The laptop only takes control at Takeoff / Calibrate / E-STOP. Before that,
@@ -31,6 +35,7 @@ Safety
 Detects ALL object types by default ("People only" toggle in the More panel).
 
 """
+import faulthandler
 import json
 import os
 import socket
@@ -38,6 +43,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
 
 import cv2
 import numpy as np
@@ -45,12 +51,20 @@ from ultralytics import YOLO
 
 from drone_control import Drone
 from display_utils import BigWindow
+from faces import MAX_UPLOAD_BYTES, FaceID, clean_name, label_ascii
 from gestures import GestureController
 from follow_ctrl import FollowMotion
+from web_access import cors_headers, request_allowed
+
+faulthandler.enable()     # a crash inside OpenCV prints where it happened instead of closing silently
 
 URL = "rtsp://192.168.1.1:7070/webcam"
 PORT = 8000
+HELPER_API = 3          # bumped when the web API changes (the AI Ready School page checks it)
 SHOW_WINDOW = "--no-window" not in sys.argv
+# --local-only (the packaged app): answer only this laptop. No firewall prompt, and
+# the phone controller is off because no other device can reach the page.
+LOCAL_ONLY = "--local-only" in sys.argv
 SAVE_DIR = os.path.join(os.path.expanduser("~"), "drone_media")
 
 CONF = 0.4
@@ -76,7 +90,8 @@ class State:
         self.follow = False
         self.follow_speed = 0.5         # 0.3 .. 1.0, scales the follow turn/forward speed
         self.people_only = "--person" in sys.argv
-        self.vertical = "--vertical" in sys.argv
+        # On by default: follow also climbs/descends to keep the target centred.
+        self.vertical = "--no-vertical" not in sys.argv
         self.rotate = False
         self.recording = False
         self.writer = None
@@ -85,17 +100,20 @@ class State:
         self.fps = 0.0
         self.last_phone = 0.0
         self.manual_t = 0.0
+        self.find_name = None           # Find: lock onto this known person when their face is seen
         self.log = []
 
     def note(self, msg):
         print(msg)
         with self.lock:
-            self.log = (self.log + [time.strftime("%H:%M:%S ") + msg])[-6:]
+            self.log = (self.log + [time.strftime("%H:%M:%S ") + msg])[-12:]
 
 
 S = State()
 drone = Drone(speed=1)
+drone.on_log = S.note             # drone messages (e.g. why a takeoff was refused) reach the page log
 G = GestureController()
+F = FaceID()
 FM = FollowMotion()
 os.makedirs(SAVE_DIR, exist_ok=True)
 
@@ -107,8 +125,15 @@ def lock_at(x, y):
             return None
         b = min(hits, key=lambda b: (b["x2"] - b["x1"]) * (b["y2"] - b["y1"]))
         S.target_id, S.target_size = b["id"], b["h_frac"]
-    S.note(f"LOCKED #{b['id']} {b['name']}")
+    stop_find("you locked something else")
+    S.note(f"LOCKED #{b['id']} {b.get('who') or b['name']}")
     return b
+
+
+def stop_find(why):
+    if S.find_name:
+        S.note(f"find {S.find_name} stopped - {why}")
+        S.find_name = None
 
 
 def command(name, value=None):
@@ -118,9 +143,11 @@ def command(name, value=None):
             S.note("takeoff sent (laptop has control) - motors should start within 1 s")
         else:
             S.note("takeoff NOT sent - see the message above (drone connected? lights steady?)")
+            return False                  # the page shows the refusal
     elif name == "pair":
-        if drone.pair():
-            S.note("pairing: throttle up, then down - watch the drone's lights turn steady")
+        if not drone.pair():
+            return False
+        S.note("pairing: throttle up, then down - watch the drone's lights turn steady")
     elif name == "fixstatus":
         drone.reset_flying(not drone.flying)
         S.note("status fixed: drone is " + ("FLYING" if drone.flying else "ON THE GROUND"))
@@ -128,7 +155,10 @@ def command(name, value=None):
         FM.reverse_yaw = not FM.reverse_yaw
         S.note("follow turn direction " + ("REVERSED" if FM.reverse_yaw else "normal"))
     elif name == "land":
-        S.follow = False; drone.land(); S.note("land")
+        S.follow = False
+        if drone.land() is False:         # refused: the reason is already in the log
+            return False
+        S.note("land")
     elif name == "hover":
         S.follow = False; drone.hover(); S.note("hover")
     elif name == "estop":
@@ -137,12 +167,40 @@ def command(name, value=None):
         S.follow = False; drone.disable_control(); S.note("control given back to the remote")
     elif name == "calibrate":
         if drone.flying:
-            S.note("calibrate only on the ground"); return True
+            S.note("calibrate only on the ground"); return False
         drone.enable_control(); drone.calibrate(); S.note("gyro calibration - keep drone flat")
     elif name == "follow":
         S.follow = not S.follow; S.note("follow " + ("ON" if S.follow else "OFF"))
     elif name == "unlock":
-        S.target_id = None; G.release(); S.note("unlocked (gesture pilot released)")
+        S.target_id = None; G.release(); stop_find("unlocked"); S.note("unlocked (gesture pilot released)")
+    elif name == "faces":
+        if F.enabled:
+            F.enabled = False; stop_find("face recognition off"); S.note("face recognition OFF")
+        elif F.load(S.note):
+            S.note("face recognition ON - " + F.status())
+        else:
+            S.note(F.status()); return False
+    elif name == "reloadfaces":
+        F.load(S.note)
+        if S.find_name and S.find_name not in F.gallery:
+            stop_find("no photos of them any more")
+        S.note("photos reloaded - " + F.status())
+        return F.enabled
+    elif name == "find":
+        who = (value or "").strip()
+        if not who:
+            stop_find("cancelled")
+        elif not F.enabled or who not in F.gallery:
+            S.note(f"can't find {who}: " + ("turn face recognition on first" if not F.enabled
+                                             else "no photos of them in " + F.faces_dir)); return False
+        else:
+            S.find_name = who
+            S.note(f"finding {who} - the drone locks on when it sees their face")
+    elif name == "openfaces":
+        os.makedirs(F.faces_dir, exist_ok=True)
+        if hasattr(os, "startfile"):
+            os.startfile(F.faces_dir)        # Explorer on this laptop
+        S.note("photos folder: " + F.faces_dir + " (one folder per person, named after them)")
     elif name == "gestures":
         try:
             G.set_enabled(not G.enabled)
@@ -362,14 +420,36 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def _cors(self):
+        for k, v in cors_headers(self.headers.get("Origin"), self.headers.get("Host")):
+            self.send_header(k, v)
+
+    def _allowed(self):
+        """Refuse other websites (see web_access.py). Answers 403 and returns False."""
+        if request_allowed(self.headers.get("Origin"), self.headers.get("Host")):
+            return True
+        self._send(403, json.dumps({"ok": False, "error": "origin not allowed"}))
+        return False
+
     def _send(self, code, body, ctype="application/json"):
         data = body if isinstance(body, bytes) else body.encode()
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        self._cors()
         self.end_headers()
         self.wfile.write(data)
+
+    def do_OPTIONS(self):
+        # CORS / Chrome local-network preflight from the AI Ready School page
+        if not request_allowed(self.headers.get("Origin"), self.headers.get("Host")):
+            self.send_response(403); self.send_header("Content-Length", "0"); self.end_headers()
+            return
+        self.send_response(204)
+        self._cors()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def _body(self):
         n = int(self.headers.get("Content-Length", 0) or 0)
@@ -379,6 +459,8 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def do_GET(self):
+        if not self._allowed():
+            return
         path = self.path.split("?")[0]
         if path == "/test":
             # quick check page: if this shows the video, the stream works on the phone
@@ -391,12 +473,15 @@ class Handler(BaseHTTPRequestHandler):
             S.last_phone = time.time()
             with S.lock:
                 body = json.dumps(dict(
+                    helper=HELPER_API, follow_speed=S.follow_speed,
                     mode=S.mode, follow=S.follow, fps=S.fps, w=S.frame_size[0], h=S.frame_size[1],
                     log=S.log, control=drone.control_on, flying=drone.flying, speed=drone.speed,
                     headless=drone.headless, people=S.people_only, vertical=S.vertical,
                     gestures=G.enabled, gstatus=G.status(),
                     reverse=FM.reverse_yaw, pairing=drone.pairing, linked=drone.connected,
                     rotate=S.rotate, recording=S.recording,
+                    faces=F.enabled, face_names=F.names, face_counts=F.counts,
+                    find=S.find_name or "", fstatus=F.status(),
                     video_age=round(time.time() - STREAM.t, 1) if STREAM and STREAM.t else -1))
             self._send(200, body)
         elif path == "/frame.jpg":
@@ -428,10 +513,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, "{}")
 
     def do_POST(self):
+        if not self._allowed():
+            return
         S.last_phone = time.time()
         path, _, query = self.path.partition("?")
         if path.startswith("/cmd/"):
-            value = query[2:] if query.startswith("v=") else None
+            value = (parse_qs(query).get("v") or [None])[0]     # names may hold spaces (%20)
             try:
                 ok = command(path[5:], value)
             except Exception as e:
@@ -441,6 +528,25 @@ class Handler(BaseHTTPRequestHandler):
             p = self._body()
             ok = manual_sticks(p.get("lx", 0), p.get("ly", 0), p.get("rx", 0), p.get("ry", 0))
             self._send(200, json.dumps({"ok": ok}))
+        elif path in ("/faces/add", "/faces/remove"):
+            # Photos sent from the app's Add person dialog, and Remove person.
+            name = (parse_qs(query).get("name") or [""])[0]
+            if path == "/faces/add":
+                n = int(self.headers.get("Content-Length", 0) or 0)
+                if n > MAX_UPLOAD_BYTES:
+                    self._send(413, json.dumps({"ok": False, "error": "photo bigger than 12 MB"}))
+                    return
+                ok, msg = F.add_photo(name, self.rfile.read(n) if n else b"", S.note)
+                if ok:
+                    S.note(f"photo added for {clean_name(name)} ({msg}) - " + F.status())
+            else:
+                ok, msg = F.remove_person(name)
+                if ok:
+                    if S.find_name == clean_name(name):
+                        stop_find("they were removed")
+                    S.note(f"removed {clean_name(name)} and their photos")
+            self._send(200 if ok else 400, json.dumps({"ok": ok, "error": None if ok else msg,
+                                                       "note": msg if ok else None}))
         elif path == "/click":
             p = self._body()
             try:
@@ -544,6 +650,7 @@ def relock(target, boxes, W, H):
         return None
     old = S.target_id
     S.target_id = best["id"]
+    F.memory.carry(old, best["id"], time.time())
     if G.pilot_id == old:
         G.pilot_id = best["id"]          # gesture pilot follows the new ID too
     S.note(f"re-locked #{old} -> #{best['id']}")
@@ -554,6 +661,7 @@ def handle_gesture(ev, boxes):
     """Turn an accepted gesture into an action (only the pilot's gestures get here)."""
     kind = ev[0]
     if kind in ("claim", "follow"):
+        stop_find("a gesture pilot took over")
         b = next((b for b in boxes if b["id"] == ev[1]), None)
         if b:
             with S.lock:
@@ -594,20 +702,38 @@ def main():
     print("Loading YOLO model...")
     model = YOLO("yolo11n.pt")
 
+    # Gestures start ON (there is no takeoff gesture; buttons always win).
+    if "--no-gestures" not in sys.argv:
+        try:
+            print("Loading pose model for gestures...")
+            G.set_enabled(True)
+            S.note("gestures ON - raise one arm for 2 s to become pilot")
+        except Exception as e:
+            G.enabled = False
+            S.note(f"gestures unavailable: {e} (run Drone AI once with internet to download the pose model)")
+
+    if "--no-faces" not in sys.argv:
+        print("Loading known faces...")
+        F.load(S.note)
+        S.note("known people: " + F.status())
+
     if not drone.start():
         print("No reply from drone control port - check WiFi / close the phone app.")
     print("Physical remote still in control. Laptop takes over at Takeoff / Calibrate / E-STOP.")
 
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    server = ThreadingHTTPServer(("127.0.0.1" if LOCAL_ONLY else "0.0.0.0", PORT), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    ips = laptop_ips()
+    ips = [] if LOCAL_ONLY else laptop_ips()
     print("\n" + "=" * 60)
     if ips:
         print("  On your phone open (type it exactly, no spaces):")
         for ip in ips:
             print(f"      http://{ip}:{PORT}")
-    else:
-        print("  No phone link found. Turn on Windows Mobile Hotspot, then restart this script.")
+    elif not LOCAL_ONLY:
+        print("  No phone link (fine for the AI Ready School page). For the phone controller,")
+        print("  turn on Windows Mobile Hotspot, then restart this script.")
+    print(f"  AI Ready School: open the Drone tool in Chrome on THIS laptop")
+    print(f"  (it connects to http://127.0.0.1:{PORT} by itself).")
     print(f"  Snapshots / recordings are saved in {SAVE_DIR}")
     print("=" * 60 + "\n")
 
@@ -656,19 +782,33 @@ def main():
                                       h_frac=(y2 - y1) / H))
             with S.lock:
                 S.boxes, S.frame_size = boxes, (W, H)
+            for tid, who in F.update(frame, boxes).items():
+                for b in boxes:
+                    if b["id"] == tid:
+                        b["who"] = who
             for ev in G.update(frame, boxes, H):
                 handle_gesture(ev, boxes)
             target = next((b for b in boxes if b["id"] == S.target_id), None)
+            if S.find_name:
+                hit = next((b for b in boxes if b.get("who") == S.find_name), None)
+                if hit and (target is None or target["id"] != hit["id"]):
+                    with S.lock:
+                        S.target_id, S.target_size = hit["id"], hit["h_frac"]
+                    target = hit
+                    S.last_target = None
+                    S.note(f"found {S.find_name} - locked #{hit['id']}")
             target = relock(target, boxes, W, H)
 
             for b in boxes:
                 locked = target is not None and b["id"] == target["id"]
                 color = (0, 0, 255) if locked else (0, 200, 0)
                 cv2.rectangle(frame, (b["x1"], b["y1"]), (b["x2"], b["y2"]), color, 3 if locked else 1)
-                cv2.putText(frame, f"#{b['id']} {b['name']}", (b["x1"], max(15, b["y1"] - 5)),
+                label = label_ascii(b["who"]) if b.get("who") else b["name"]
+                cv2.putText(frame, f"#{b['id']} {label}", (b["x1"], max(15, b["y1"] - 5)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2 if locked else 1)
             cv2.drawMarker(frame, (W // 2, H // 2), (255, 255, 255), cv2.MARKER_CROSS, 20, 1)
             G.draw(frame, cv2)
+            F.draw(frame, cv2)
 
             yaw = pitch = thr = 0.0
             if target:
@@ -692,7 +832,7 @@ def main():
                 mode = "MANUAL (joysticks)"
             elif S.follow and target and not frozen:
                 drone.set_sticks(pitch=pitch, throttle=thr, yaw=yaw, full_range=True)
-                mode = f"FOLLOWING #{target['id']}"
+                mode = f"FOLLOWING #{target['id']}" + (f" {label_ascii(target['who'])}" if target.get("who") else "")
             else:
                 if not drone.pairing:
                     drone.hover()
@@ -700,10 +840,12 @@ def main():
                     mode = "VIDEO FROZEN - hovering"
                 elif S.follow and S.target_id is not None:
                     mode = f"TARGET #{S.target_id} LOST - hovering"
+                elif S.find_name and not target:
+                    mode = f"LOOKING FOR {label_ascii(S.find_name)}"
                 elif S.follow:
                     mode = "FOLLOW ON - tap a target"
                 elif target:
-                    mode = f"LOCKED #{target['id']} - press Follow"
+                    mode = f"LOCKED #{target['id']}" + (f" {label_ascii(target['who'])}" if target.get("who") else "") + " - press Follow"
                 else:
                     mode = "tap an object to lock"
             S.mode = mode

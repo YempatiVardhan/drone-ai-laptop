@@ -47,6 +47,7 @@ class Drone:
         self.half_len = SPEED_HALF_LEN.get(speed, 45)
         self.lens_alt = False
         self.verbose = verbose
+        self.on_log = None            # optional callback(msg): e.g. show refusals on the web page
         self.sock = None
         self.board_id = None          # filled from the drone's reply
         self.last_reply = 0.0         # time of the drone's last answer
@@ -282,5 +283,7 @@ class Drone:
             pass
 
     def _log(self, msg):
-        if self.verbose:
+        if self.on_log is not None:
+            self.on_log(msg)
+        elif self.verbose:
             print(f"[drone] {msg}")

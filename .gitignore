@@ -10,3 +10,12 @@ tilt_config.json
 __pycache__/
 *.pyc
 .venv/
+# photos of known people (if DRONE_FACES_DIR points here) - never commit them
+drone_faces/
+*.png
+*.jpeg
+*.webp
+*.onnx.part
+# packaged app build (build_app.bat): venv, PyInstaller work files, the zip
+build/
+dist/
