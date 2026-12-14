@@ -15,15 +15,6 @@ The ready-to-run Windows app is **DroneAI-Windows.zip** on this repository's
 Unzip it and double-click `DroneAI.exe`. This repository holds the source the app is built from
 (`build_app.bat`, see below).
 
-## Licence
-This repository's code and the Drone AI app are licensed under the
-**GNU Affero General Public License v3.0** – see [LICENSE](LICENSE).
-
-The app and this code use [Ultralytics](https://github.com/ultralytics/ultralytics) (YOLO11 models
-and library), which is licensed under **AGPL-3.0**; the zip bundles it, and this repository is the
-matching source. Other bundled parts: PyTorch (BSD-3-Clause), OpenCV (Apache 2.0), lap (BSD-2-Clause),
-NumPy (BSD-3-Clause), and the OpenCV Zoo face models YuNet (MIT) and SFace (Apache 2.0).
-
 ```
 AI Ready School page (Chrome, same laptop) ──http://127.0.0.1:8000──┐
 Phone (browser) ──────────────── hotspot :8000 ─────────────────────┤
@@ -46,7 +37,7 @@ a **USB WiFi adapter** (recommended), an **ethernet cable**, or **phone USB teth
 
 ## Who may connect
 `web_access.py` refuses other websites: only the helper's own page and the app's sites
-(aireadyschool.com, learnia.ai, `localhost:3000` for development) get answers, and only through an
+(app.aireadyschool.com, aireadyschool.com, learnia.ai, `localhost:3000` for development) get answers, and only through an
 IP-address or `localhost` host name. Add a staging site with `setx DRONE_APP_ORIGINS https://staging.example.com`.
 `python web_access.py` runs its self-test.
 
@@ -59,6 +50,8 @@ download. Differences from running `drone_web.py`:
   phone controller (that is launcher option 2)
 - it joins FLOW-UFO by itself if Windows has the network saved, like `DroneAI.bat`
 - its console stays open after an error so the message can be read
+- it registers the `droneai://` link for the Windows user on every start (`launch_link.py`), so the
+  Drone page's **Start Drone AI** button can open it; started twice, it says so and closes
 
 Build it on a Windows laptop with Python 3.11 and internet:
 ```
@@ -144,6 +137,8 @@ On by default in `drone_web.py` (start it with `--no-gestures` to keep them off;
 | `follow_ctrl.py` | Smooth, delay-tolerant follow steering (same as the Android app) |
 | `gestures.py` | Arm-gesture recognition and pilot rules (YOLO11n-pose) |
 | `faces.py` | Known people: face fingerprints from your photos, names on tracked people (YuNet + SFace) |
+| `find_search.py` | Find Person: the room search's decisions, settings and log (drone_web.py does the flying) |
+| `launch_link.py` | The `droneai://` link behind the page's Start Drone AI button (`--remove` takes it away) |
 | `display_utils.py` | Full-screen laptop video window |
 | `drone_track.py` | Detection + lock-on without flight control (option 2) |
 | `drone_follow.py` | Laptop-only follow mode (no phone) |
@@ -153,9 +148,11 @@ On by default in `drone_web.py` (start it with `--no-gestures` to keep them off;
 | `app_main.py`, `build_app.bat`, `requirements-app.txt`, `App README.txt` | The packaged Drone AI app for teachers: start-up, build, pinned versions, the readme in the zip |
 
 ## Known people (face recognition)
-Give the drone photos and it puts names on those people and can **Find** one of them.
-- **Add person** on the app's Drone page: type a name, pick 3–10 clear photos of their face (one
-  face per photo, different days and light). The browser turns each photo upright, shrinks it and
+Give the drone photos and it puts names on those people and can search for one of them
+(**Find Person**, below).
+- **Add person** on the app's Drone page: type a name, add 5–15 clear photos of their face (one
+  face per photo, different days and light) - picked files, or taken with the webcam or the drone's
+  camera (`GET /raw.jpg`, the picture without boxes). The browser turns each photo upright, shrinks it and
   drops camera details (such as location); the helper checks it shows a face, saves it in
   `%USERPROFILE%\drone_faces\<Name>\` and recognises them at once (`POST /faces/add?name=`).
   The bin button removes a person and deletes their folder (`POST /faces/remove?name=`).
@@ -163,14 +160,42 @@ Give the drone photos and it puts names on those people and can **Find** one of 
   **Reload photos**. Another folder: `setx DRONE_FACES_DIR "D:\faces"`.
 - Nothing is trained. Each photo becomes a face fingerprint (OpenCV Zoo **YuNet** detector, MIT,
   and **SFace** recogniser, Apache 2.0) when the helper starts; faces seen by the drone are compared
-  with them (cosine ≥ 0.40, change with `setx DRONE_FACE_MATCH 0.45`). A tracked person gets a name
-  after two matches and keeps it while tracked, also with their back turned.
-- **Find <name>** locks onto that person whenever their face is seen, also after losing them; with
-  Follow on, the drone follows them. Clicking another object, Unlock or a gesture pilot stops Find.
+  with them (cosine ≥ 0.40: Find Person settings, or `setx DRONE_FACE_MATCH 0.45` for the default).
+  A tracked person gets a name after two matches and keeps it while tracked, also with their back
+  turned. The video shows each face's best name and score, or "too small".
 - Faces need to be about 24 px or bigger: roughly within 3 m of the drone's 640 × 352 camera.
+  Smaller faces count as "unknown", never as "not a match".
 - Privacy: photos stay in that folder, fingerprints only in memory (gone when the helper stops),
   and the app page only gets the names. Only add people who agreed; for students, with their
   parents' permission. `--no-faces` starts the helper without it. `python faces.py --check` lists who it found.
+
+## Find Person (`find_search.py`)
+Pick a name on the app's Drone page (or the phone page's **More > Find person**) and press **Find**:
+1. **Scan**: turn one step (30°), pause so the late video settles (1.2 s), look (1.5 s); a full turn.
+2. A clear face: hover and **verify** (up to 2.5 s). Two matches over several frames = found; a few
+   clear non-matches = that person is ignored for the rest of the search.
+3. A face too small to judge: noted, or with **Fly closer** on (off by default), turn to that person
+   and fly slowly closer until the face is big enough, they fill 60 % of the picture, or 3 s pass.
+4. A full turn without them: fly forward 1 s, scan again; give up after 3 rounds.
+5. **Found**: lock on, follow, "Found <name>" on the page and a sound on the laptop. Out of sight for
+   3 s: search for them again.
+6. **Time limit** 120 s for the whole Find (there is no battery reading): hover, or land with
+   **Land at the end** on. Giving up after the last round does the same.
+
+**Dry run** is on whenever the helper starts (`--fly` turns it off): the search runs fully and the
+video and page show the commands it *would* send, but the drone only hovers. Switching Dry run stops a
+running search. A real search needs a flying drone with laptop control, and the page asks first.
+
+Safety: every stick Find sends, following included, is capped at **30 %** (Speed limit). Emergency
+stop, Land, Hover, Remote, Unlock, touching a joystick, locking something else, a gesture pilot or a
+silent page (2 s) end it at once. Turns are timed, not measured (no compass): set **Turn rate** with
+**Test turn** - one step on its own; count the steps a full turn takes. The drone drifts indoors and
+sees no obstacles: open space, people standing back, props guards.
+
+Every number is adjustable (page: Find person > Settings; `GET/POST /search/settings`), saved in
+`%USERPROFILE%\drone_media\find_settings.json`. Each Find writes a log of its state changes, face
+scores and commands (`SEND` / `WOULD SEND`) to `drone_media\find_<time>_<name>.log`.
+`python find_search.py` runs the search logic's self-test.
 
 ## Follow
 The video reaches the laptop ~0.3–0.7 s late, so follow uses a smooth controller (`follow_ctrl.py`):

@@ -4,7 +4,7 @@ web_access.py - who may talk to the drone helper's web server.
 Two kinds of page use it:
   * the helper's own phone page (http://192.168.137.1:8000 or http://127.0.0.1:8000),
   * the AI Ready School "Drone" tool, opened in a browser on this laptop, which
-    calls http://127.0.0.1:8000 from https://aireadyschool.com (or learnia.ai).
+    calls http://127.0.0.1:8000 from https://app.aireadyschool.com (or learnia.ai).
 
 Any other website open on the laptop must not be able to fly the drone, so:
   * the Host header must be an IP address or "localhost" (blocks DNS rebinding,
@@ -20,6 +20,7 @@ import os
 from urllib.parse import urlsplit
 
 APP_ORIGINS = {
+    "https://app.aireadyschool.com",   # where the app is served
     "https://aireadyschool.com",
     "https://www.aireadyschool.com",
     "https://learnia.ai",
@@ -87,6 +88,7 @@ if __name__ == "__main__":       # python web_access.py  -> quick self-test
         ("http://127.0.0.1:8000", "127.0.0.1:8000"),
         ("http://192.168.137.1:8000", "192.168.137.1:8000"),
         ("https://aireadyschool.com", "127.0.0.1:8000"),
+        ("https://app.aireadyschool.com", "127.0.0.1:8000"),
         ("https://learnia.ai", "localhost:8000"),
         ("http://localhost:3000", "127.0.0.1:8000"),
     ]
@@ -96,11 +98,13 @@ if __name__ == "__main__":       # python web_access.py  -> quick self-test
         (None, "evil.example:8000"),
         ("null", "127.0.0.1:8000"),
         ("https://aireadyschool.com.evil.example", "127.0.0.1:8000"),
+        ("https://evil-app.aireadyschool.com.example", "127.0.0.1:8000"),
     ]
     for o, h in ok:
         assert request_allowed(o, h), (o, h)
     for o, h in refused:
         assert not request_allowed(o, h), (o, h)
     assert cors_headers("https://aireadyschool.com", "127.0.0.1:8000")
+    assert cors_headers("https://app.aireadyschool.com", "127.0.0.1:8000")
     assert not cors_headers("https://evil.example", "127.0.0.1:8000")
     print("web_access: all checks passed")

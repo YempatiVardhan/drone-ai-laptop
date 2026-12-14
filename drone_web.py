@@ -14,8 +14,12 @@ Phone screen (turn the phone sideways, tap "Full screen"):
   * Snapshot (download to phone), video recording (saved on the laptop)
   * Arm gestures (More > Gestures): one arm up = pilot + follow, both up = hover,
     arms stretched out sideways = land. Only the pilot is obeyed; no takeoff gesture.
-  * Known people (faces.py): photos in ~/drone_faces/<name>/ -> their name on the video,
-    and Find locks onto that person whenever their face is seen (--no-faces turns it off).
+  * Known people (faces.py): photos in ~/drone_faces/<name>/ -> their name on the video
+    (--no-faces turns it off).
+  * Find Person (find_search.py): the drone searches the room for one known person - turns in
+    steps, checks faces, optionally flies closer, moves on after a full turn - then locks on and
+    follows them. Dry run (on at start, --fly turns it off) shows the commands instead of sending
+    them. Settings in ~/drone_media/find_settings.json, one log per Find in ~/drone_media.
 
 Setup each time
   1. Drone on. Laptop on FLOW-UFO WiFi. KY UFO app closed.
@@ -29,6 +33,8 @@ Safety
   * The laptop only takes control at Takeoff / Calibrate / E-STOP. Before that,
     and after "Remote", the physical remote flies the drone.
   * Follow moves the drone only with a locked target; lost target / frozen video -> hover.
+  * Find Person: every stick capped (30 % by default); Emergency stop, Land, Hover, Remote,
+    Unlock, the joysticks and a silent page stop it at once; time limit -> hover (or land).
   * Phone page silent for 2 s -> follow off + hover. Joystick packets stop -> sticks centre.
   * Laptop keys in the video window: x = E-STOP, space = hover, q = land + quit.
 
@@ -52,6 +58,7 @@ from ultralytics import YOLO
 from drone_control import Drone
 from display_utils import BigWindow
 from faces import MAX_UPLOAD_BYTES, FaceID, clean_name, label_ascii
+from find_search import FindSearch, Move, SearchLog, clean_settings, load_settings, save_settings, settings_spec
 from gestures import GestureController
 from follow_ctrl import FollowMotion
 from web_access import cors_headers, request_allowed
@@ -60,7 +67,8 @@ faulthandler.enable()     # a crash inside OpenCV prints where it happened inste
 
 URL = "rtsp://192.168.1.1:7070/webcam"
 PORT = 8000
-HELPER_API = 3          # bumped when the web API changes (the AI Ready School page checks it)
+HELPER_API = 4          # bumped when the web API changes (the AI Ready School page checks it)
+# 4: Find Person search (search/dry_run/would_send in /status, /search/settings, /raw.jpg)
 SHOW_WINDOW = "--no-window" not in sys.argv
 # --local-only (the packaged app): answer only this laptop. No firewall prompt, and
 # the phone controller is off because no other device can reach the page.
@@ -100,7 +108,11 @@ class State:
         self.fps = 0.0
         self.last_phone = 0.0
         self.manual_t = 0.0
-        self.find_name = None           # Find: lock onto this known person when their face is seen
+        self.find_name = None           # Find Person: who is being searched for (mirrors FS.name)
+        # Dry run: Find Person runs fully but its moves are only shown and logged; the drone hovers.
+        self.dry_run = "--fly" not in sys.argv
+        self.would_send = ""
+        self.raw = None                 # last frame without drawings, for photos from the drone camera
         self.log = []
 
     def note(self, msg):
@@ -116,6 +128,33 @@ G = GestureController()
 F = FaceID()
 FM = FollowMotion()
 os.makedirs(SAVE_DIR, exist_ok=True)
+SEARCH_SETTINGS = os.path.join(SAVE_DIR, "find_settings.json")
+FS = FindSearch(load_settings(SEARCH_SETTINGS))
+FLOG = SearchLog(SAVE_DIR)
+
+
+def apply_face_settings():
+    F.match = FS.s["match_threshold"]
+    F.min_face_px = FS.s["min_face_px"]
+    F.memory.confirm_hits = FS.s["confirm_hits"]
+
+
+apply_face_settings()
+
+
+def beep(kind):
+    """Found / gave up: a sound on the laptop too (best effort, Windows only)."""
+    try:
+        import winsound
+        winsound.MessageBeep(winsound.MB_OK if kind == "found" else winsound.MB_ICONHAND)
+    except Exception:
+        pass
+
+
+def flush_search_events():
+    for e in FS.take_events():
+        S.note("find: " + e)
+        FLOG.write(e)
 
 
 def lock_at(x, y):
@@ -131,9 +170,34 @@ def lock_at(x, y):
 
 
 def stop_find(why):
-    if S.find_name:
-        S.note(f"find {S.find_name} stopped - {why}")
-        S.find_name = None
+    """Any override (buttons, joysticks, lock, gestures) ends Find Person at once."""
+    if FS.active:
+        FS.stop(why)
+        flush_search_events()
+        FLOG.close()
+    S.find_name, S.would_send, F.target = None, "", None
+
+
+def start_find(who):
+    who = (who or "").strip()
+    if not F.enabled or who not in F.gallery:
+        S.note(f"can't find {who}: " + ("turn face recognition on first" if not F.enabled
+                                         else "no photos of them in " + F.faces_dir))
+        return False
+    if not S.dry_run and not (drone.control_on and drone.flying):
+        S.note(f"can't search for {who}: take off first (or turn Dry run on to try it on the ground)")
+        return False
+    stop_find("a new search")
+    with S.lock:
+        S.target_id, S.follow = None, False      # the search drives until it finds them
+    FS.start(who, time.time())
+    S.find_name, F.target = who, who
+    FLOG.open(who)
+    FLOG.write("settings " + json.dumps(FS.s) + (" DRY RUN" if S.dry_run else " FLYING"))
+    flush_search_events()
+    if S.dry_run:
+        S.note("find: DRY RUN - the moves are shown, the drone only hovers")
+    return True
 
 
 def command(name, value=None):
@@ -155,16 +219,18 @@ def command(name, value=None):
         FM.reverse_yaw = not FM.reverse_yaw
         S.note("follow turn direction " + ("REVERSED" if FM.reverse_yaw else "normal"))
     elif name == "land":
-        S.follow = False
+        S.follow = False; stop_find("you pressed Land")
         if drone.land() is False:         # refused: the reason is already in the log
             return False
         S.note("land")
     elif name == "hover":
-        S.follow = False; drone.hover(); S.note("hover")
+        S.follow = False; stop_find("you pressed Hover"); drone.hover(); S.note("hover")
     elif name == "estop":
-        S.follow = False; drone.enable_control(); drone.emergency_stop(); S.note("EMERGENCY STOP")
+        S.follow = False; stop_find("EMERGENCY STOP")
+        drone.enable_control(); drone.emergency_stop(); S.note("EMERGENCY STOP")
     elif name == "release":
-        S.follow = False; drone.disable_control(); S.note("control given back to the remote")
+        S.follow = False; stop_find("control given to the remote")
+        drone.disable_control(); S.note("control given back to the remote")
     elif name == "calibrate":
         if drone.flying:
             S.note("calibrate only on the ground"); return False
@@ -182,20 +248,30 @@ def command(name, value=None):
             S.note(F.status()); return False
     elif name == "reloadfaces":
         F.load(S.note)
+        apply_face_settings()
         if S.find_name and S.find_name not in F.gallery:
             stop_find("no photos of them any more")
         S.note("photos reloaded - " + F.status())
         return F.enabled
     elif name == "find":
-        who = (value or "").strip()
-        if not who:
-            stop_find("cancelled")
-        elif not F.enabled or who not in F.gallery:
-            S.note(f"can't find {who}: " + ("turn face recognition on first" if not F.enabled
-                                             else "no photos of them in " + F.faces_dir)); return False
-        else:
-            S.find_name = who
-            S.note(f"finding {who} - the drone locks on when it sees their face")
+        if (value or "").strip():
+            return start_find(value)
+        stop_find("you pressed Stop search"); S.follow = False; drone.hover()
+    elif name == "stopsearch":
+        stop_find("you pressed Stop search"); S.follow = False; drone.hover()
+    elif name == "dryrun":
+        stop_find("Dry run switched")             # never turn real moves on in the middle of a search
+        S.dry_run = not S.dry_run
+        S.note("dry run " + ("ON - Find Person only shows its moves" if S.dry_run
+                             else "OFF - Find Person flies the drone"))
+    elif name == "searchturn":
+        if S.dry_run or not (drone.control_on and drone.flying):
+            S.note("test turn: needs a flying drone with Dry run off"); return False
+        stop_find("test turn"); S.follow = False
+        FS.start_test_turn(time.time()); flush_search_events()
+    elif name == "searchreset":
+        FS.s = clean_settings({}); save_settings(SEARCH_SETTINGS, FS.s); apply_face_settings()
+        S.note("find settings back to the defaults")
     elif name == "openfaces":
         os.makedirs(F.faces_dir, exist_ok=True)
         if hasattr(os, "startfile"):
@@ -251,6 +327,8 @@ def manual_sticks(lx, ly, rx, ry):
         if S.follow:                      # touching a joystick cancels follow
             S.follow = False
             S.note("joystick used - follow OFF")
+        if FS.active:
+            stop_find("joystick used")
     drone.set_sticks(roll=vals[2], pitch=vals[3], throttle=vals[1], yaw=vals[0])
     return True
 
@@ -336,6 +414,12 @@ button.warn{background:#ef6c00}
     &#128080; Both arms up 1.5 s: hover<br>
     &#8596; Both arms out sideways (T) 2 s: land<br>
     Only the pilot is obeyed. No takeoff gesture. Unlock releases the pilot.</div>
+  <h4>Find person</h4>
+  <div class="row"><select id="fsel" style="flex:1;padding:8px;border-radius:8px;border:0;background:#333;color:#fff"></select></div>
+  <div class="row"><button id="fgo" onclick="findGo()">Find</button>
+    <button onclick="c('stopsearch')">Stop search</button>
+    <button id="dry" onclick="c('dryrun')">Dry run</button></div>
+  <div class="row" id="fst" style="color:#aaa"></div>
 </div>
 <div id="rot">Turn your phone sideways<br>for the controller</div>
 <div id="warn">Lost connection to laptop</div>
@@ -344,6 +428,8 @@ const $=id=>document.getElementById(id);
 let fw=640,fh=352,control=false;
 function c(n,v,ask){ if(ask&&!confirm(ask))return;
   fetch('/cmd/'+n+(v!==null&&v!==undefined?'?v='+v:''),{method:'POST'}).catch(()=>{}); }
+function findGo(){const n=$('fsel').value;if(n)c('find',encodeURIComponent(n));}
+let fnames='';
 function togglePanel(){const p=$('panel');p.style.display=p.style.display=='block'?'none':'block';}
 function fs(){const d=document.documentElement;(d.requestFullscreen||d.webkitRequestFullscreen).call(d)
   .then(()=>screen.orientation&&screen.orientation.lock&&screen.orientation.lock('landscape').catch(()=>{})).catch(()=>{});}
@@ -408,6 +494,13 @@ async function poll(){
     if(s.gestures)$('st').textContent+=' | '+s.gstatus;$('rotate').className=s.rotate?'on':'';
     document.querySelectorAll('.stick').forEach(el=>el.style.opacity=s.control?1:.35);
     if(s.video_age>2)$('st').textContent+=' | NO VIDEO '+s.video_age+'s';
+    const names=(s.face_names||[]).join('\n');
+    if(names!==fnames){fnames=names;const sel=$('fsel'),keep=sel.value;sel.innerHTML='';
+      (s.face_names||[]).forEach(n=>sel.add(new Option(n,n)));if(keep)sel.value=keep;}
+    $('dry').className=s.dry_run?'on':'';$('dry').textContent=s.dry_run?'Dry run ON':'Dry run OFF';
+    const f=s.search||{};
+    $('fst').textContent=f.active?(f.state+' '+f.name+' - '+f.left_sec+' s left'):(f.message||'No one with photos? Add them on the AI Ready School Drone page.');
+    if(f.active)$('st').textContent+=' | FIND '+f.name+(s.dry_run?' (dry run)':'');
     $('log').textContent=s.log.slice(-3).join('\n');$('warn').style.display='none';
   }catch(e){$('warn').style.display='flex';}
   setTimeout(poll,400);
@@ -482,6 +575,8 @@ class Handler(BaseHTTPRequestHandler):
                     rotate=S.rotate, recording=S.recording,
                     faces=F.enabled, face_names=F.names, face_counts=F.counts,
                     find=S.find_name or "", fstatus=F.status(),
+                    search=dict(FS.info(time.time()), active=FS.active), dry_run=S.dry_run,
+                    would_send=S.would_send,
                     video_age=round(time.time() - STREAM.t, 1) if STREAM and STREAM.t else -1))
             self._send(200, body)
         elif path == "/frame.jpg":
@@ -490,6 +585,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, S.jpeg, "image/jpeg")
             else:
                 self._send(503, "no frame", "text/plain")
+        elif path == "/raw.jpg":
+            # the drone camera's picture without boxes, for Add person > Drone camera
+            raw = S.raw
+            if raw is None:
+                self._send(503, "no frame", "text/plain")
+            else:
+                self._send(200, cv2.imencode(".jpg", raw, [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes(),
+                           "image/jpeg")
+        elif path == "/search/settings":
+            self._send(200, json.dumps(settings_spec(FS.s)))
         elif path == "/last.jpg":
             if S.last_snapshot:
                 self._send(200, S.last_snapshot, "image/jpeg")
@@ -542,11 +647,17 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 ok, msg = F.remove_person(name)
                 if ok:
-                    if S.find_name == clean_name(name):
+                    if S.find_name and S.find_name == clean_name(name):
                         stop_find("they were removed")
                     S.note(f"removed {clean_name(name)} and their photos")
             self._send(200 if ok else 400, json.dumps({"ok": ok, "error": None if ok else msg,
                                                        "note": msg if ok else None}))
+        elif path == "/search/settings":
+            FS.s = clean_settings(self._body(), FS.s)
+            save_settings(SEARCH_SETTINGS, FS.s)
+            apply_face_settings()
+            S.note("find settings saved")
+            self._send(200, json.dumps(settings_spec(FS.s)))
         elif path == "/click":
             p = self._body()
             try:
@@ -686,6 +797,37 @@ def clamp(v, m):
     return max(-m, min(m, v))
 
 
+def drive(yaw, pitch, thr, find, now, kind="move"):
+    """Send sticks - or, for Find Person in Dry run, only show and log them (the drone hovers)."""
+    if find:
+        FLOG.command(Move(kind, yaw, pitch, thr), S.dry_run, now)
+        if S.dry_run:
+            S.would_send = f"{kind}: turn {yaw:+.2f}  forward {pitch:+.2f}  up {thr:+.2f}"
+            drone.hover()
+            return
+    S.would_send = ""
+    drone.set_sticks(pitch=pitch, throttle=thr, yaw=yaw, full_range=True)
+
+
+def lock_found(b):
+    with S.lock:
+        S.target_id, S.target_size = b["id"], b["h_frac"]
+    S.last_target = None
+    S.follow = True
+
+
+def end_find():
+    """Find Person ended by itself: time limit, last round, or the test turn finished."""
+    result = FS.result
+    FLOG.close()
+    S.find_name, F.target, S.would_send = None, None, ""
+    if result in ("timed_out", "gave_up"):
+        S.follow = False
+        beep("end")
+        if FS.s["auto_land"] and drone.flying and drone.control_on and not S.dry_run:
+            command("land")
+
+
 def dz(v):
     return 0.0 if abs(v) < DEADZONE else v
 
@@ -748,6 +890,8 @@ def main():
         while True:
             raw = stream.frame
             if raw is None:
+                if FS.active and FS.expire(time.time()):     # the time limit runs on without video
+                    flush_search_events(); end_find()
                 if time.time() - S.manual_t > MANUAL_HOLD and not drone.pairing:
                     drone.hover()
                 S.mode = "laptop is not getting video from the drone"
@@ -780,6 +924,7 @@ def main():
                     x1, y1, x2, y2 = map(int, xyxy)
                     boxes.append(dict(id=tid, name=model.names[cls], x1=x1, y1=y1, x2=x2, y2=y2,
                                       h_frac=(y2 - y1) / H))
+            S.raw = frame.copy()          # before anything is drawn on it
             with S.lock:
                 S.boxes, S.frame_size = boxes, (W, H)
             for tid, who in F.update(frame, boxes).items():
@@ -789,15 +934,31 @@ def main():
             for ev in G.update(frame, boxes, H):
                 handle_gesture(ev, boxes)
             target = next((b for b in boxes if b["id"] == S.target_id), None)
-            if S.find_name:
-                hit = next((b for b in boxes if b.get("who") == S.find_name), None)
-                if hit and (target is None or target["id"] != hit["id"]):
-                    with S.lock:
-                        S.target_id, S.target_size = hit["id"], hit["h_frac"]
-                    target = hit
-                    S.last_target = None
-                    S.note(f"found {S.find_name} - locked #{hit['id']}")
             target = relock(target, boxes, W, H)
+
+            # ---- Find Person: the search decides, this loop does it (or only shows it in Dry run)
+            now = time.time()
+            find_move = None
+            if FS.active and not phone_ok:
+                stop_find("the page stopped answering"); S.follow = False
+            elif FS.active:
+                if FS.state == "found" and target is None:
+                    hit = next((b for b in boxes if b.get("who") == FS.name), None)
+                    if hit:                       # recognised again under a new track ID
+                        lock_found(hit); target = hit
+                for tid, small, who, score in F.observed:
+                    FLOG.write(f"face #{tid}: " + ("too small" if small else f"{who or '?'} score {score:.2f}"))
+                found_before = FS.found_at
+                find_move = FS.tick(now, W, H, [b for b in boxes if b["name"] == "person"],
+                                    F.observed, target is not None)
+                if FS.state == "found" and FS.found_at != found_before:
+                    hit = next((b for b in boxes if b["id"] == FS.found_id), None)
+                    if hit:
+                        lock_found(hit); target = hit
+                    beep("found")
+                flush_search_events()
+                if not FS.active:
+                    end_find()
 
             for b in boxes:
                 locked = target is not None and b["id"] == target["id"]
@@ -823,6 +984,10 @@ def main():
                     S.note("target keeps escaping - follow stopped (wrong way? More > Reverse turn)")
             else:
                 FM.reset()
+            find_follow = FS.active and FS.state == "found"
+            if find_follow:                       # Find Person's follow stays under its speed cap too
+                cap = FS.s["max_speed"]
+                yaw, pitch, thr = clamp(yaw, cap), clamp(pitch, cap), clamp(thr, cap)
 
             if S.follow and not phone_ok:
                 S.follow = False
@@ -831,23 +996,36 @@ def main():
             if manual:
                 mode = "MANUAL (joysticks)"
             elif S.follow and target and not frozen:
-                drone.set_sticks(pitch=pitch, throttle=thr, yaw=yaw, full_range=True)
+                drive(yaw, pitch, thr, find_follow, now, "follow")
                 mode = f"FOLLOWING #{target['id']}" + (f" {label_ascii(target['who'])}" if target.get("who") else "")
+            elif find_move is not None and find_move.kind == "move" and not frozen:
+                drive(find_move.yaw, find_move.pitch, find_move.throttle, True, now)
+                mode = label_ascii(FS.label(now))
             else:
                 if not drone.pairing:
                     drone.hover()
+                if FS.active:
+                    FLOG.command(Move(), S.dry_run, now)
+                    S.would_send = "hover" if S.dry_run else ""
                 if frozen:
                     mode = "VIDEO FROZEN - hovering"
+                elif FS.active:
+                    mode = label_ascii(FS.label(now))
                 elif S.follow and S.target_id is not None:
                     mode = f"TARGET #{S.target_id} LOST - hovering"
-                elif S.find_name and not target:
-                    mode = f"LOOKING FOR {label_ascii(S.find_name)}"
                 elif S.follow:
                     mode = "FOLLOW ON - tap a target"
                 elif target:
                     mode = f"LOCKED #{target['id']}" + (f" {label_ascii(target['who'])}" if target.get("who") else "") + " - press Follow"
                 else:
                     mode = "tap an object to lock"
+            if FS.active:
+                mode += "  [DRY RUN]" if S.dry_run else ""
+                cv2.putText(frame, label_ascii(FS.label(now)), (8, H - 12),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+                if S.dry_run and S.would_send:
+                    cv2.putText(frame, "DRY RUN - would send " + S.would_send, (8, H - 30),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 200, 255), 1)
             S.mode = mode
 
             frames += 1

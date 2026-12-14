@@ -203,8 +203,12 @@ class FaceID:
         self.skipped = []            # photos with no usable face
         self.problem = None          # why recognition can't run
         self.memory = IdentityMemory()
+        self.match = MATCH           # adjustable from the page (Find Person settings)
+        self.min_face_px = MIN_FACE_PX
+        self.target = None           # Find Person: also score every face against this person
         self.frame_no = 0
-        self.faces = []              # last frame's faces, for drawing
+        self.faces = []              # last face check: ((x, y, w, h), name, score, small), for drawing
+        self.observed = []           # this frame's face checks: (track id, small, name, target score)
         self._upload_models = None   # the web thread's copy, for photos sent from the app
         self._upload_lock = threading.Lock()
 
@@ -355,6 +359,7 @@ class FaceID:
     def update(self, frame, boxes):
         """Returns {track id: name} for the tracked people recognised so far."""
         now = time.time()
+        self.observed = []
         if not self.enabled or not self.gallery:
             self.faces = []
             return {}
@@ -364,22 +369,34 @@ class FaceID:
         self.frame_no += 1
         if self.frame_no % EVERY_N_FRAMES == 0:
             self.faces = []
+            gallery, target = self.gallery, self.target
             for row in self._detect(self.det, frame):
                 x, y, w, h = (float(v) for v in row[:4])
                 owner = face_owner((x, y, w, h), boxes)
-                if min(w, h) < MIN_FACE_PX:
-                    self.faces.append(((x, y, w, h), None))
+                oid = owner["id"] if owner is not None else None
+                if min(w, h) < self.min_face_px:
+                    # too small to judge: "unknown", never "not a match"
+                    self.faces.append(((x, y, w, h), None, 0.0, True))
+                    self.observed.append((oid, True, None, 0.0))
                     continue
-                name, _ = best_match(self._fingerprint(self.rec, frame, row), self.gallery)
-                self.faces.append(((x, y, w, h), name))
-                if owner is not None:
-                    self.memory.observe(owner["id"], name, now)
+                feat = self._fingerprint(self.rec, frame, row)
+                name, score = best_match(feat, gallery, threshold=self.match)
+                if target in gallery:
+                    score = float(np.max(gallery[target] @ feat))   # how close to the one being searched for
+                self.faces.append(((x, y, w, h), name, score, False))
+                self.observed.append((oid, False, name, score))
+                if oid is not None:
+                    self.memory.observe(oid, name, now)
         return self.memory.names(now)
 
     def draw(self, frame, cv2):
-        for (x, y, w, h), name in self.faces:
-            color = (255, 200, 0) if name else (160, 160, 160)
+        """Face boxes with the name and score, or "too small"."""
+        for (x, y, w, h), name, score, small in self.faces:
+            hit = name is not None and (self.target is None or name == self.target)
+            color = (0, 255, 0) if hit else (0, 200, 255) if small else (160, 160, 160)
             cv2.rectangle(frame, (int(x), int(y)), (int(x + w), int(y + h)), color, 1)
+            label = "too small" if small else f"{label_ascii(name) if name else '?'} {score:.2f}"
+            cv2.putText(frame, label, (int(x), int(y + h) + 12), cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1)
 
 
 # ================================================================ self-test

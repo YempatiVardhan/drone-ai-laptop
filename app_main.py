@@ -10,6 +10,8 @@ Differences from running drone_web.py by hand:
     and nothing else on the network can reach it; the phone controller (launcher
     option 2) is not part of the app
   - the console stays open after an error so the message can be read
+  - it registers the droneai:// link, so the Drone page's "Start Drone AI"
+    button can start it (launch_link.py); started twice, it just says so
 
 Built by build_app.bat. Run from source the same way:  python app_main.py
 """
@@ -113,6 +115,16 @@ def pause(message):
 
 
 def main():
+    import launch_link
+
+    # A droneai:// link (the Drone page's Start button) is only a way to start:
+    # drop it before anything reads sys.argv as options.
+    sys.argv[1:], by_link = launch_link.split_link_args(sys.argv[1:])
+    if (getattr(sys, "frozen", False) and "--self-test" not in sys.argv) or "--register-link" in sys.argv:
+        launch_link.register(launch_link.open_command())
+    if "--register-link" in sys.argv and not getattr(sys, "frozen", False):
+        print("droneai:// now starts this script (python app_main.py).")
+        return
     if os.name == "nt":
         os.system("title Drone AI")
     # Must be set before OpenCV loads: the drone streams its video over UDP.
@@ -123,6 +135,14 @@ def main():
         sys.exit(0 if self_test() else 1)
     if "--local-only" not in sys.argv:
         sys.argv.append("--local-only")
+    if launch_link.helper_running():
+        print("Drone AI is already running on this laptop (its other window).")
+        if not by_link:
+            pause("Use that window, or close it first to start again.")
+        else:
+            import time
+            time.sleep(4)
+        return
 
     print("=" * 60)
     print("  DRONE AI for AI Ready School")
